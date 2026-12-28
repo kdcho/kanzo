@@ -164,10 +164,12 @@ fn expand(folder: &Path) -> PathBuf {
 pub struct Offer {
     agents: &'static [Agent],
     folders: BTreeMap<String, PathBuf>,
+    auto: bool,
 }
 
 pub fn offer(home: &Home) -> Result<Offer, String> {
-    Ok(Offer { agents: available(), folders: home.folders().map_err(|e| format!("{e:#}"))? })
+    let said = |e| format!("{e:#}");
+    Ok(Offer { agents: available(), folders: home.folders().map_err(said)?, auto: home.auto_mode().map_err(said)? })
 }
 
 /// Remembers the folder the user chose for a project. Quotes come with a path that Explorer copied.
@@ -379,6 +381,14 @@ mod tests {
         assert!(after.starts_with(before.trim_end()), "{after}");
         let folders = Home::open(home.dir.clone()).unwrap().config.folders;
         assert_eq!(folders, BTreeMap::from([("api".into(), repo.clone()), ("web".into(), repo)]));
+
+        assert!(home.auto_mode().unwrap());
+        for on in [false, true, false] {
+            home.set_auto_mode(on).unwrap();
+            assert_eq!(home.auto_mode().unwrap(), on);
+        }
+        assert_eq!(home.folders().unwrap(), folders, "the switch is no folder");
+        assert!(!Home::open(home.dir.clone()).unwrap().config.auto_mode);
     }
 
     #[test]

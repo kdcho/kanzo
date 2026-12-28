@@ -1673,6 +1673,8 @@ async function loadAgents() {
     const offer = await api("GET", "/agents", null, "local");
     agents = offer.agents || [];
     folders = offer.folders || {};
+    $("#settings-auto").checked = offer.auto;
+    $("#settings-auto-row").hidden = !agents.includes("claude");
   } catch { agents = []; }
   document.documentElement.classList.toggle("can-hand", agents.length > 0);
   if (agents.length) $("#p-comment").placeholder = tr("Add a comment, or ask @claude or @gemini");
@@ -2874,6 +2876,10 @@ async function saveSetting(box, fields) {
     loadBoard();
   } catch (err) { box.checked = !box.checked; toast(err.message); }
 }
+$("#settings-auto").addEventListener("change", async (e) => {
+  try { await api("PUT", "/agents", { auto: e.target.checked }, "local"); } catch (err) { toast(err.message); }
+  loadAgents();
+});
 $("#settings-backlog").addEventListener("change", (e) => saveSetting(e.target, { backlog: e.target.checked }));
 $("#settings-refinement").addEventListener("change", (e) => saveSetting(e.target, { refinement: e.target.checked }));
 $("#settings-closed").addEventListener("change", (e) => saveSetting(e.target, { closed: e.target.checked }));

@@ -160,7 +160,8 @@ Turn on Backlog in Settings for a column agents leave alone, until you move its 
 
 On Windows and macOS, **Hand to agent**, the terminal icon on a card or the button in its panel, starts Claude Code or Gemini (Google's Antigravity CLI, `agy`) on that task, in the project's repo. Claude works with no window, and the task shows what it does. Gemini opens in a terminal, and Claude can too, from the menu. Nothing starts without the click.
 
-- **What Claude may do:** edit files in the repo and run its usual tests and builds. For anything else, like deleting, pushing or a web request, it asks on the task: **Allow**, **Always allow** in this repo, or **Deny**.
+- **What Claude may do:** edit files in the repo and run its usual tests and builds. For the rest it uses Claude Code's auto mode, where an automatic check decides. Before it pushes, deletes a folder or discards changes in git, it asks on the task: **Allow** or **Deny**. The check is a judgment, not a wall: Claude can also delete single files, use the web and change files outside the repo.
+- **To be asked about more,** turn off **Auto mode for Claude** in Settings: then it asks about everything but edits in the repo, tests and builds.
 - **What it changed:** the task lists the files. Click one to compare it with how it was before, in VS Code.
 - **Only after refinement:** on a task in refinement it only reads, and Kanzo checks that on the board.
 

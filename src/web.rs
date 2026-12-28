@@ -212,7 +212,7 @@ fn router(home: Home, guard: Arc<Guard>, shutdown: CancellationToken, push: Arc<
         .route("/api/settings", patch(update_settings));
     let runs = Arc::new(Runs::new(home.clone(), push.clone()));
     let runs = Router::new()
-        .route("/api/agents", get(offer_agents).post(hand_to_agent))
+        .route("/api/agents", get(offer_agents).post(hand_to_agent).put(set_agents))
         .route("/api/agents/runs", get(runs_now).post(ask_agent))
         .route("/api/agents/runs/{id}", delete(stop_run))
         .route("/api/agents/runs/{id}/answer", post(answer_run))
@@ -1037,6 +1037,16 @@ async fn open_file(State(home): Shared, Json(o): Json<OpenFile>) -> Reply {
 async fn offer_agents(State(home): Shared) -> Reply {
     let offer = blocking(move || crate::agents::offer(&home)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(offer).into_response())
+}
+
+#[derive(Deserialize)]
+struct AgentSettings {
+    auto: bool,
+}
+
+async fn set_agents(State(home): Shared, Json(s): Json<AgentSettings>) -> Reply {
+    blocking(move || home.set_auto_mode(s.auto)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(json!({})).into_response())
 }
 
 async fn repos_here(State(home): Shared) -> Reply {

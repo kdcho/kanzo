@@ -33,6 +33,10 @@ mcp_http = true
 # from another computer, so they can't open files or change sharing.
 # hosts = ["board.example.ts.net"]
 
+# Claude Code's auto mode for work that "Hand to agent" starts with no window: a check decides
+# what Claude may run. With false, it asks you about all but edits, tests and builds.
+# auto_mode = true
+
 # The editor that file:/// links in tasks open in, as a full path. Without it,
 # macOS uses your default text editor, and other systems can't open them.
 # editor = "/usr/local/bin/cursor"
@@ -68,6 +72,8 @@ pub struct Config {
     #[serde(rename = "statuses")]
     _statuses: Option<toml::Value>,
     pub mcp_http: bool,
+    /// See `Home::auto_mode`.
+    pub auto_mode: bool,
     pub editor: Option<PathBuf>,
     pub hosts: Vec<String>,
     /// Each project's folder on this computer, for "Hand to agent"; see `Home::folders`.
@@ -81,6 +87,7 @@ impl Default for Config {
             listen: IpAddr::V4(Ipv4Addr::LOCALHOST),
             _statuses: None,
             mcp_http: true,
+            auto_mode: true,
             editor: None,
             hosts: Vec::new(),
             folders: BTreeMap::new(),
@@ -148,18 +155,40 @@ impl Home {
         let folders = &mut config["folders"];
         let folders = folders.as_table_like_mut().context("folders in config.toml is not a table")?;
         folders.insert(project, toml_edit::value(folder.to_string_lossy().as_ref()));
-        // Whole or not at all: the board can't start with half a config.
+        self.write_config(&config)
+    }
+
+    /// Whole or not at all: the board can't start with half a config.
+    fn write_config(&self, config: &toml_edit::DocumentMut) -> Result<()> {
+        let path = self.config_path();
         let new = path.with_extension("toml.new");
         fs::write(&new, config.to_string()).with_context(|| format!("cannot write {}", new.display()))?;
         fs::rename(&new, &path).with_context(|| format!("cannot write {}", path.display()))
     }
 
-    /// Read again each time, so a folder set while the board runs counts at once.
-    pub fn folders(&self) -> Result<BTreeMap<String, PathBuf>> {
+    /// Whether Claude works in its auto mode when it has no window.
+    pub fn set_auto_mode(&self, on: bool) -> Result<()> {
         let path = self.config_path();
         let text = fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
-        let config: Config = toml::from_str(&text).with_context(|| format!("{} is not valid", path.display()))?;
-        Ok(config.folders)
+        let mut config: toml_edit::DocumentMut =
+            text.parse().with_context(|| format!("{} is not valid", path.display()))?;
+        config["auto_mode"] = toml_edit::value(on);
+        self.write_config(&config)
+    }
+
+    pub fn auto_mode(&self) -> Result<bool> {
+        Ok(self.config_now()?.auto_mode)
+    }
+
+    pub fn folders(&self) -> Result<BTreeMap<String, PathBuf>> {
+        Ok(self.config_now()?.folders)
+    }
+
+    /// Read again each time, so what is set while the board runs counts at once.
+    fn config_now(&self) -> Result<Config> {
+        let path = self.config_path();
+        let text = fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        toml::from_str(&text).with_context(|| format!("{} is not valid", path.display()))
     }
 
     pub fn db_path(&self) -> PathBuf {

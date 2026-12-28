@@ -89,6 +89,46 @@ const ASKS: [&str; 12] = [
     "git restore",
 ];
 
+/// The same in Claude's auto mode, where a check decides about the rest: what can't be undone or
+/// leaves this computer. One with a `*` is a whole rule, and
+/// rmdir is only Bash's: PowerShell's stands for any Remove-Item.
+const ASKS_AUTO: [&str; 34] = [
+    "rm -r",
+    "rm -rf",
+    "rm -fr",
+    "rm -R",
+    "rm -Rf",
+    "rm --recursive",
+    "rm * -r",
+    "rm * -r *",
+    "rm * -rf",
+    "rm * -rf *",
+    "rm * -fr*",
+    "rm *-Recurse*",
+    "Bash(rmdir *)",
+    "Remove-Item *-Recurse*",
+    "Remove-Item * -r",
+    "Remove-Item *-r *",
+    "git push",
+    "git -C * push*",
+    "git -c * push*",
+    "git reset",
+    "git -C * reset*",
+    "git -c * reset*",
+    "git clean",
+    "git -C * clean*",
+    "git -c * clean*",
+    "git checkout",
+    "git -C * checkout*",
+    "git -c * checkout*",
+    "git restore",
+    "git -C * restore*",
+    "git -c * restore*",
+    "git stash drop",
+    "git stash clear",
+    "git branch -D",
+];
+
 /// What an agent may call on the board. Not add_comment: its last message is posted for it.
 const BOARD_TOOLS: [&str; 5] = ["get_task", "list_tasks", "list_projects", "refine_task", "update_task"];
 
@@ -664,13 +704,15 @@ impl Runs {
         let cli = agent.cli();
         let exe = crate::connect::find(cli, &path)
             .ok_or_else(|| format!("{} needs `{cli}`, which isn't installed", agent.name()))?;
-        let mut said = prompt(&job.ask, works);
+        // Read for each run, so the switch in Settings counts from the next one on.
+        let auto = works && self.home.auto_mode().unwrap_or_default();
+        let mut said = prompt(&job.ask, works, auto);
         if agent == Agent::Gemini {
             said += &gemini_reads(&job.ask.task, &job.folder).await;
         }
         let kanzo = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut cmd = Command::new(exe);
-        cmd.args(arguments(agent, works, session, &said, &kanzo, &self.home.dir)).env("PATH", &path);
+        cmd.args(arguments(agent, works, auto, session, &said, &kanzo, &self.home.dir)).env("PATH", &path);
         // For the `kanzo mcp` in Gemini's own settings: the same board as this one.
         cmd.env("KANZO_HOME", &self.home.dir);
         cmd.current_dir(&job.folder).kill_on_drop(true);
@@ -955,10 +997,10 @@ async fn search_path() -> OsString {
 }
 
 /// Only the task's key, never its text: the agent reads that through MCP.
-fn prompt(ask: &Ask, works: bool) -> String {
+fn prompt(ask: &Ask, works: bool, auto: bool) -> String {
     let key = &ask.task;
     if works {
-        return work_prompt(ask);
+        return work_prompt(ask, auto);
     }
     let start = match ask.why {
         Why::Mention => format!(
@@ -978,7 +1020,7 @@ fn prompt(ask: &Ask, works: bool) -> String {
     )
 }
 
-fn work_prompt(ask: &Ask) -> String {
+fn work_prompt(ask: &Ask, auto: bool) -> String {
     let key = &ask.task;
     let start = match ask.why {
         Why::Mention => format!(
@@ -991,10 +1033,17 @@ fn work_prompt(ask: &Ask) -> String {
              comments, move it to doing and do it. If another agent than you has it, change nothing and say so."
         ),
     };
+    let rest = if auto {
+        "Stay in this repo unless the task needs more. An automatic check reviews what else you run, and the user is \
+         asked on the task before a push, before a folder is deleted and before git throws changes away. Don't look \
+         for a way around a no."
+    } else {
+        "Anything else you call is shown to the user on the task, who allows or denies it, so call it when you need it \
+         and don't look for a way around a no."
+    };
     format!(
         "{start} You run with no window. From now on you may edit files in this repo and run its tests and builds, also \
-         if you were told before that you can only read. Anything else you call is shown to the user on the task, who \
-         allows or denies it, so call it when you need it and don't look for a way around a no. \
+         if you were told before that you can only read. {rest} \
          To keep those questions few and readable, change files with Edit and Write, not with scripts or heredocs, run \
          one short command at a time, and leave temporary files in a folder of the repo that git ignores instead of \
          deleting them. Commit, push or delete \
@@ -1042,7 +1091,15 @@ fn may_read(folder: &Path) -> String {
 }
 
 /// Claude gets its prompt on stdin. Both print one JSON object per line.
-fn arguments(agent: Agent, works: bool, session: Option<&str>, said: &str, kanzo: &Path, dir: &Path) -> Vec<String> {
+fn arguments(
+    agent: Agent,
+    works: bool,
+    auto: bool,
+    session: Option<&str>,
+    said: &str,
+    kanzo: &Path,
+    dir: &Path,
+) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     let mut add = |more: &[&str]| args.extend(more.iter().map(|a| a.to_string()));
     match agent {
@@ -1055,13 +1112,20 @@ fn arguments(agent: Agent, works: bool, session: Option<&str>, said: &str, kanzo
             if works {
                 let rules = |commands: &[&str]| -> Vec<String> {
                     let both = |c: &&str| {
-                        ["Bash", "PowerShell"].map(|shell| [format!("{shell}({c})"), format!("{shell}({c} *)")])
+                        if c.contains('(') {
+                            return vec![c.to_string()];
+                        }
+                        let forms =
+                            if c.contains('*') { vec![c.to_string()] } else { vec![c.to_string(), format!("{c} *")] };
+                        let of = |shell| forms.iter().map(move |f| format!("{shell}({f})")).collect::<Vec<_>>();
+                        [of("Bash"), of("PowerShell")].concat()
                     };
-                    commands.iter().flat_map(both).flatten().collect()
+                    commands.iter().flat_map(both).collect()
                 };
                 allowed.extend(rules(&CHECKS));
-                let asks = json!({ "permissions": { "ask": rules(&ASKS) } }).to_string();
-                add(&["--input-format", "stream-json", "--permission-mode", "acceptEdits"]);
+                let asks =
+                    json!({ "permissions": { "ask": rules(if auto { &ASKS_AUTO } else { &ASKS }) } }).to_string();
+                add(&["--input-format", "stream-json", "--permission-mode", if auto { "auto" } else { "acceptEdits" }]);
                 add(&["--permission-prompt-tool", "stdio", "--settings", &asks]);
                 add(&["--tools", "Read,Grep,Glob,Edit,Write,Bash,PowerShell,Skill"]);
             } else {
@@ -1223,16 +1287,16 @@ mod tests {
     #[test]
     fn an_agent_in_the_background_only_reads() {
         for (agent, resume) in [(Agent::Claude, "--resume"), (Agent::Gemini, "--conversation")] {
-            let args = |s| arguments(agent, false, s, "the prompt", Path::new("kanzo"), Path::new("data"));
+            let args = |s| arguments(agent, false, true, s, "the prompt", Path::new("kanzo"), Path::new("data"));
             let all = args(None).join(" ");
             assert!(!all.contains(resume) && args(Some("s1")).windows(2).any(|w| w == [resume, "s1"]), "{all}");
             assert!(!all.contains("delete_task") && !all.contains("add_comment") && !all.contains("bypass"), "{all}");
         }
-        let claude = arguments(Agent::Claude, false, None, "", Path::new("kanzo"), Path::new("data"));
+        let claude = arguments(Agent::Claude, false, true, None, "", Path::new("kanzo"), Path::new("data"));
         assert!(claude.windows(2).any(|w| w == ["--tools", "Read,Grep,Glob"]));
         assert!(claude.windows(2).any(|w| w == ["--permission-mode", "dontAsk"]));
         assert!(claude.contains(&"--strict-mcp-config".into()));
-        let gemini = arguments(Agent::Gemini, false, None, "", Path::new("kanzo"), Path::new("data"));
+        let gemini = arguments(Agent::Gemini, false, true, None, "", Path::new("kanzo"), Path::new("data"));
         let settings: Value = serde_json::from_str(&gemini[1]).unwrap();
         let deny = settings["permissions"]["deny"].to_string();
         assert!(deny.contains("command(*)") && deny.contains("write_file(*)") && deny.contains("/.ssh"), "{deny}");
@@ -1240,7 +1304,7 @@ mod tests {
 
     #[test]
     fn one_that_works_asks_before_it_deletes_or_pushes() {
-        let args = arguments(Agent::Claude, true, Some("s1"), "", Path::new("kanzo"), Path::new("data"));
+        let args = arguments(Agent::Claude, true, false, Some("s1"), "", Path::new("kanzo"), Path::new("data"));
         let after = |flag: &str| args[args.iter().position(|a| a == flag).unwrap() + 1].clone();
         assert_eq!((after("--permission-prompt-tool"), after("--resume")), ("stdio".into(), "s1".into()));
         for rule in ["Bash(rm *)", "PowerShell(Remove-Item *)", "Bash(git push)", "Bash(git push *)"] {
@@ -1253,12 +1317,25 @@ mod tests {
     }
 
     #[test]
+    fn in_auto_mode_it_still_asks_about_what_cannot_be_undone() {
+        let args = arguments(Agent::Claude, true, true, None, "", Path::new("kanzo"), Path::new("data"));
+        assert!(args.windows(2).any(|w| w == ["--permission-mode", "auto"]));
+        let settings = &args[args.iter().position(|a| a == "--settings").unwrap() + 1];
+        for rule in ["Bash(git push *)", "Bash(rm -rf *)", "PowerShell(Remove-Item *-Recurse*)", "Bash(git -C * push*)"]
+        {
+            assert!(settings.contains(rule), "{rule}");
+        }
+        assert!(settings.contains("Bash(rmdir *)") && !settings.contains("PowerShell(rmdir"), "{settings}");
+        assert!(!settings.contains("Bash(rm *)"), "one file is for the check to decide");
+    }
+
+    #[test]
     fn claude_may_read_the_images_on_a_task() {
         assert_eq!(may_read(Path::new("C:\\Users\\me\\kanzo\\images")), "Read(//c/Users/me/kanzo/images/**)");
         assert_eq!(may_read(Path::new("\\\\?\\C:\\kanzo\\images")), "Read(//c/kanzo/images/**)");
         assert_eq!(may_read(Path::new("/home/me/kanzo/images")), "Read(//home/me/kanzo/images/**)");
         for works in [true, false] {
-            let args = arguments(Agent::Claude, works, None, "", Path::new("kanzo"), Path::new("/data"));
+            let args = arguments(Agent::Claude, works, true, None, "", Path::new("kanzo"), Path::new("/data"));
             assert!(args.iter().any(|a| a.contains("Read(//data/images/**)")), "{args:?}");
         }
     }

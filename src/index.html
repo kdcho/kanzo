@@ -809,6 +809,10 @@ html:not(.ready) aside { visibility: hidden; }
           <span class="text">Notifications<span>When an agent escalates a task, on this computer</span></span>
           <span class="switch"><input type="checkbox" id="settings-notify" aria-label="Notifications"><span></span></span>
         </label>
+        <label class="setting" id="settings-auto-row" hidden>
+          <span class="text">Auto mode for Claude<span>On this computer, an automatic check decides what it may run. It still asks before it pushes, deletes a folder or discards changes in git. Off: it asks about all but edits, tests and builds</span></span>
+          <span class="switch"><input type="checkbox" id="settings-auto" aria-label="Auto mode for Claude"><span></span></span>
+        </label>
         <label class="setting">
           <span class="text">Backlog column<span>A column before todo, for tasks agents leave alone</span></span>
           <span class="switch"><input type="checkbox" id="settings-backlog" aria-label="Backlog column"><span></span></span>
