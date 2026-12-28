@@ -994,7 +994,10 @@ fn work_prompt(ask: &Ask) -> String {
     format!(
         "{start} You run with no window. From now on you may edit files in this repo and run its tests and builds, also \
          if you were told before that you can only read. Anything else you call is shown to the user on the task, who \
-         allows or denies it, so call it when you need it and don't look for a way around a no. Commit, push or delete \
+         allows or denies it, so call it when you need it and don't look for a way around a no. \
+         To keep those questions few and readable, change files with Edit and Write, not with scripts or heredocs, run \
+         one short command at a time, and leave temporary files in a folder of the repo that git ignores instead of \
+         deleting them. Commit, push or delete \
          only if the task, the repo's instructions or the user say to. When the work is done and checked, or you are \
          stuck, move the task to review with update_task, without its comment: your last message is posted on the task \
          as your comment. Put in it what you changed, what you checked with the result, and what is left or unclear. \
@@ -1026,6 +1029,18 @@ async fn gemini_reads(task: &str, folder: &Path) -> String {
     said
 }
 
+/// Claude's rule to read a folder outside the repo, like the images attached to tasks. It writes
+/// an absolute path with two slashes, and C:\\ as /c/.
+fn may_read(folder: &Path) -> String {
+    let path = folder.to_string_lossy().replace('\\', "/");
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    let path = match path.split_once(":/") {
+        Some((drive, rest)) => format!("/{}/{rest}", drive.to_lowercase()),
+        None => path.into(),
+    };
+    format!("Read(/{path}/**)")
+}
+
 /// Claude gets its prompt on stdin. Both print one JSON object per line.
 fn arguments(agent: Agent, works: bool, session: Option<&str>, said: &str, kanzo: &Path, dir: &Path) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
@@ -1035,6 +1050,7 @@ fn arguments(agent: Agent, works: bool, session: Option<&str>, said: &str, kanzo
             // Only this board, not the user's other MCP servers, and only tools that read.
             let server = json!({ "command": kanzo, "args": ["--home", dir, "mcp"] });
             let mut allowed: Vec<String> = BOARD_TOOLS.iter().map(|t| format!("mcp__kanzo__{t}")).collect();
+            allowed.push(may_read(&dir.join("images")));
             add(&["-p", "--output-format", "stream-json", "--verbose"]);
             if works {
                 let rules = |commands: &[&str]| -> Vec<String> {
@@ -1234,6 +1250,17 @@ mod tests {
         let allowed = after("--allowedTools");
         assert!(allowed.contains("Bash(go test *)") && !allowed.contains("git") && !allowed.contains("delete_task"));
         assert!(!args.join(" ").contains("bypass"));
+    }
+
+    #[test]
+    fn claude_may_read_the_images_on_a_task() {
+        assert_eq!(may_read(Path::new("C:\\Users\\me\\kanzo\\images")), "Read(//c/Users/me/kanzo/images/**)");
+        assert_eq!(may_read(Path::new("\\\\?\\C:\\kanzo\\images")), "Read(//c/kanzo/images/**)");
+        assert_eq!(may_read(Path::new("/home/me/kanzo/images")), "Read(//home/me/kanzo/images/**)");
+        for works in [true, false] {
+            let args = arguments(Agent::Claude, works, None, "", Path::new("kanzo"), Path::new("/data"));
+            assert!(args.iter().any(|a| a.contains("Read(//data/images/**)")), "{args:?}");
+        }
     }
 
     #[test]

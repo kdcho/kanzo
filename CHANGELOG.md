@@ -1,3 +1,7 @@
+## 0.4.3+refinement.12
+
+Claude reads the images attached to a task without asking. While it refined or answered, it couldn't read them at all. It is also told to edit files directly and to run short commands, so its questions are fewer and easier to read.
+
 ## 0.4.3+refinement.11
 
 Claude no longer asks before it reads, edits or copies files in the repo with `sed` or `cp`. Outside the repo it still does.
