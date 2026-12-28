@@ -97,7 +97,7 @@ pub struct Shown {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Chat {
-    /// Empty for a chat Gemini began in a terminal: it doesn't say which one it is.
+    /// Empty for a chat Gemini began in a terminal, until `Runs::learn` finds it.
     session: String,
     folder: PathBuf,
     /// When it last started, in seconds since 1970.
@@ -140,6 +140,8 @@ pub struct Runs {
     home: Home,
     push: Arc<Push>,
     inner: Mutex<Inner>,
+    /// Held while chats.json is read and written back.
+    saving: Mutex<()>,
 }
 
 /// Everything one run needs, copied out of the list.
@@ -153,7 +155,7 @@ struct Job {
 
 impl Runs {
     pub fn new(home: Home, push: Arc<Push>) -> Self {
-        Self { home, push, inner: Mutex::default() }
+        Self { home, push, inner: Mutex::default(), saving: Mutex::default() }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -166,11 +168,36 @@ impl Runs {
     }
 
     fn keep(&self, id: &str, chat: Option<Chat>) {
+        self.edit(|chats| {
+            match chat {
+                Some(chat) => chats.insert(id.into(), chat),
+                None => chats.remove(id),
+            };
+        });
+    }
+
+    /// Fills in the chats that Gemini began in a terminal: it makes their ids itself, and lists
+    /// them only after they start.
+    fn learn(&self) {
+        let list = dirs::home_dir().map(|h| h.join(".gemini/antigravity-cli/conversation_summaries.db"));
+        let Some(list) = list else { return };
+        for (id, chat) in self.chats().into_iter().filter(|(_, c)| c.session.is_empty()) {
+            let Some(session) = id.split(' ').nth(1).and_then(|task| gemini_chat(&list, task, chat.at)) else {
+                continue;
+            };
+            self.edit(|chats| {
+                // Unless another chat began meanwhile.
+                if let Some(c) = chats.get_mut(&id).filter(|c| **c == chat) {
+                    c.session = session;
+                }
+            });
+        }
+    }
+
+    fn edit(&self, change: impl FnOnce(&mut BTreeMap<String, Chat>)) {
+        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
         let mut chats = self.chats();
-        match chat {
-            Some(chat) => chats.insert(id.into(), chat),
-            None => chats.remove(id),
-        };
+        change(&mut chats);
         let saved = serde_json::to_vec_pretty(&chats).map_err(std::io::Error::other);
         if let Err(e) = saved.and_then(|text| crate::home::write_whole(&self.home.dir.join(FILE), &text)) {
             eprintln!("kanzo: cannot save {FILE}: {e}");
@@ -178,6 +205,7 @@ impl Runs {
     }
 
     pub fn now(&self) -> Now {
+        self.learn();
         let host = joined(&self.home);
         let chats = self.chats().into_iter().filter_map(|(id, chat)| {
             let mut parts = id.split(' ');
@@ -262,6 +290,7 @@ impl Runs {
     /// Opens an agent on a task in a terminal, to do the work: in the chat it has on it, or in a
     /// new one if it has none or the user wants one.
     pub fn hand(&self, ask: &Ask, new: bool) -> Result<(), String> {
+        self.learn();
         let folder = agents::folder_of(&self.home, &ask.task)?;
         let id = chat_id(self.idle(ask)?.as_deref(), &ask.task, ask.agent);
         let had = self.chats().remove(&id).filter(|c| !new && c.folder == folder && !c.session.is_empty());
@@ -288,6 +317,7 @@ impl Runs {
 
     fn chat(&self, ask: &Ask) -> Result<Chat, String> {
         let host = self.idle(ask)?;
+        self.learn();
         let chat = self.chats().remove(&chat_id(host.as_deref(), &ask.task, ask.agent));
         chat.ok_or_else(|| format!("{} has no chat on {} here", ask.agent.name(), ask.task))
     }
@@ -348,6 +378,7 @@ impl Runs {
     /// Runs the agent once, or again in a new chat if the one it had is gone. Its last message.
     async fn run(&self, job: &Job, refining: &mut bool) -> Result<String, String> {
         let chat_id = chat_id(job.host.as_deref(), &job.ask.task, job.ask.agent);
+        self.learn();
         // A chat belongs to its folder: after "Change repo" a new one starts.
         let had = self
             .chats()
@@ -512,6 +543,19 @@ impl Drop for Tree {
 fn no_chat(error: &str) -> bool {
     let error = error.to_lowercase();
     error.contains("no conversation found") || (error.contains("conversation") && error.contains("not found"))
+}
+
+/// The chat Gemini began on a task in a terminal at `since` or later, from the list it keeps for
+/// its own menu. The list isn't an API: if it changes, the next message begins a new chat.
+fn gemini_chat(list: &Path, task: &str, since: u64) -> Option<String> {
+    use rusqlite::{Connection, OpenFlags};
+    let db =
+        Connection::open_with_flags(list, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    let newest = "SELECT conversation_id FROM conversation_summaries
+                  WHERE substr(preview, 1, length(?1)) = ?1 AND parent_conversation_id = ''
+                    AND unixepoch(substr(last_modified_time, 1, 19)) >= ?2
+                  ORDER BY last_modified_time DESC LIMIT 1";
+    db.query_row(newest, rusqlite::params![agents::opening(task), since as i64], |r| r.get(0)).ok()
 }
 
 /// A random id for a chat, as Claude wants one: a version 4 UUID.
@@ -851,6 +895,27 @@ mod tests {
         let parts: Vec<usize> = id.split('-').map(str::len).collect();
         assert_eq!((parts, &id[14..15]), (vec![8, 4, 4, 4, 12], "4"));
         assert_ne!(id, uuid().unwrap());
+    }
+
+    #[test]
+    fn finds_the_chat_gemini_began_in_a_terminal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let list = tmp.path().join("list.db");
+        assert_eq!(gemini_chat(&list, "api#1", 0), None);
+        let db = rusqlite::Connection::open(&list).unwrap();
+        db.execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id text, preview text, last_modified_time datetime,
+                                                  parent_conversation_id text);
+             INSERT INTO conversation_summaries VALUES
+               ('old', 'I am handing you Kanzo task api#1. Read', '2026-01-01 10:00:00.5+00:00', ''),
+               ('new', 'I am handing you Kanzo task api#1. Read', '2026-01-02 10:00:00.5+00:00', ''),
+               ('helper', 'I am handing you Kanzo task api#1. Read', '2026-01-03 10:00:00.5+00:00', 'new'),
+               ('other', 'I am handing you Kanzo task api#12. Read', '2026-01-03 10:00:00.5+00:00', '');",
+        )
+        .unwrap();
+        assert_eq!(gemini_chat(&list, "api#1", 0), Some("new".into()));
+        assert_eq!(gemini_chat(&list, "api#12", 0), Some("other".into()));
+        assert_eq!(gemini_chat(&list, "api#1", 1_767_434_400), None, "it began before this one was started");
     }
 
     #[test]

@@ -62,11 +62,17 @@ fn project_of(key: &str) -> Result<&str, String> {
     }
 }
 
+/// How a chat begun in a terminal starts, which is how `runs` finds Gemini's again.
+pub fn opening(key: &str) -> String {
+    format!("I am handing you Kanzo task {key}.")
+}
+
 /// Only the task's key, never its text: the agent reads that through MCP. No `;`, which splits
 /// commands in Windows Terminal, and no quotes.
 fn prompt(key: &str) -> String {
+    let opening = opening(key);
     format!(
-        "I am handing you Kanzo task {key}. Read it with get_task. If it is in refinement, take it with refine_task \
+        "{opening} Read it with get_task. If it is in refinement, take it with refine_task \
          and only refine it. Otherwise move it to doing and work on it, keeping the card up to date. If another agent \
          already has it, ask me before you continue."
     )

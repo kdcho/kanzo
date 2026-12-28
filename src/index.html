@@ -438,6 +438,23 @@ html:not(.can-hand) .hand { display: none; }
 .comment.mine .who { flex-direction: row-reverse; }
 .comment.mine .remove { margin: 0 auto 0 0; }
 .comment.mine .said { border-radius: 16px 4px 16px 16px; border-color: transparent; background: color-mix(in srgb, var(--who) 18%, var(--panel)); }
+.comment .via { color: var(--faint); font-size: 12px; }
+.comment .reply { color: var(--muted); }
+.comment .reply + .remove { margin-left: 0; margin-right: 0; }
+.comment.mine .reply { order: 1; margin: 0 auto 0 0; }
+.comment.mine .reply + .remove { order: 2; margin: 0 -4px 0 0; }
+.comment .reply:hover { color: var(--text); background: var(--hover); }
+.said blockquote { margin: 0 0 8px; padding: 6px 12px; border-left-color: color-mix(in srgb, var(--text) 35%, transparent); border-radius: 0 8px 8px 0; background: color-mix(in srgb, var(--text) 6%, transparent); font-size: 13px; }
+.said blockquote.linked { cursor: pointer; }
+.said blockquote.linked:hover { background: color-mix(in srgb, var(--text) 11%, transparent); }
+.flash .said { animation: flash 1.6s ease-out; }
+@keyframes flash { 0%, 40% { box-shadow: 0 0 0 2px var(--link); } }
+.replying { display: flex; align-items: center; gap: 8px; margin: 0 14px; padding: 12px 0 8px; border-bottom: 1px solid var(--border); font-size: 13px; color: var(--muted); }
+.replying[hidden] { display: none; }
+.replying .quoted { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.replying b { color: var(--text); font-weight: 600; margin-right: 4px; }
+.replying .ghost { width: auto; padding: 4px; }
+.replying .ghost .icon svg { width: 14px; height: 14px; }
 .mention { padding: 1px 5px; border-radius: 6px; background: color-mix(in srgb, var(--who) 20%, transparent); color: color-mix(in srgb, var(--who) 75%, var(--text)); font-weight: 600; }
 .comment .remove {
   margin-left: auto; padding: 3px; border: 0; border-radius: 6px; background: none; color: var(--faint);
@@ -737,6 +754,7 @@ html:not(.ready) aside { visibility: hidden; }
       <div id="p-comments"></div>
       <div id="p-runs" aria-live="polite"></div>
       <form class="composer" id="p-comment-form">
+        <div class="replying" id="p-replying" hidden></div>
         <div class="thumbs" id="p-pending"></div>
         <textarea id="p-comment" rows="2" placeholder="Add a comment" aria-autocomplete="list" aria-controls="p-mentions"></textarea>
         <div class="results suggest" id="p-mentions" role="listbox" aria-label="Agents" hidden></div>

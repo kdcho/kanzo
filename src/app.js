@@ -163,6 +163,7 @@ const ICONS = {
   more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
   plus: '<path d="M5 12h14M12 5v14"/>',
   list: '<path d="M4 6h16M4 12h16M4 18h16"/>',
+  reply: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 6 6v5"/>',
   trash: '<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
   copy: '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2"/>',
@@ -1472,6 +1473,7 @@ async function openTask(id) {
   $("#p-comment").value = drafts.get(id) || "";
   pending = [];
   renderPending();
+  renderReplying();
   fit($("#p-comment"));
   updateHash();
   await refreshTask();
@@ -1544,11 +1546,14 @@ async function refreshTask() {
     const body = el("div", { class: "md" });
     body.innerHTML = markdown(c.body);
     markMentions(body);
+    linkQuote(body, c, comments);
     const attached = images.filter((i) => i.comment_id === c.id);
     const by = writer(c.author);
-    return el("div", { class: `comment by-${by.id}` + (by.id === "me" ? " mine" : "") },
+    return el("div", { "data-comment": c.id, class: `comment by-${by.id}` + (by.id === "me" ? " mine" : "") },
       avatar(by),
-      el("div", { class: "who" }, el("b", { title: c.author }, by.name), timeEl(c.created_at),
+      el("div", { class: "who" }, el("b", { title: c.author }, by.name), by.terminal ? el("span", { class: "via" }, tr("in the terminal")) : null, timeEl(c.created_at),
+        el("button", { class: "remove reply", title: tr("Reply"), "aria-label": tr("Reply"), onmousedown: (e) => e.preventDefault(),
+                       onclick: () => replyTo(c) }, icon("reply")),
         el("button", { class: "remove", title: tr("Delete comment"), "aria-label": tr("Delete comment"),
                        onclick: () => deleteComment(c) }, icon("trash"))),
       c.body ? el("div", { class: "said" }, body) : null,
@@ -1561,12 +1566,76 @@ async function refreshTask() {
 // src/runs.rs posts for them. The user's own say `me`.
 function writer(author) {
   if (author === "me") return { id: "me", name: tr("You") };
-  if (/^claude/i.test(author)) return { id: "claude", name: author === "claude-code" ? "Claude Code" : author === "claude" ? "Claude" : author };
-  if (/gemini|antigravity/i.test(author)) return { id: "gemini", name: "Gemini" };
+  if (/^claude/i.test(author)) return { id: "claude", name: "Claude", terminal: author !== "claude" };
+  if (/gemini|antigravity/i.test(author)) return { id: "gemini", name: "Gemini", terminal: author !== "gemini" };
   return { id: "agent", name: author };
 }
 
 const avatar = (by) => el("span", { class: `avatar by-${by.id}`, "aria-hidden": "true" }, by.id === "me" ? icon("human") : by.name[0].toUpperCase());
+
+// A reply is a quote on top of the comment, so agents and boards of any version read it too.
+let replying = null;
+
+// A comment's words without its own quote or Markdown's marks, as a quote shows them.
+function wordsOnly(body) {
+  const node = el("div");
+  node.innerHTML = markdown(body);
+  if (node.firstElementChild?.matches("blockquote")) node.firstElementChild.remove();
+  node.querySelectorAll("p, li, h1, h2, h3, h4, pre, tr, br").forEach((n) => n.after(" "));
+  return node.textContent.replace(/\s+/g, " ").trim();
+}
+
+function replyTo(c) {
+  const by = writer(c.author), box = $("#p-comment");
+  // The part selected in it, if any, like one of an agent's questions.
+  const picked = getSelection(), said = document.querySelector(`[data-comment="${c.id}"] .said`);
+  const part = said && picked.rangeCount && said.contains(picked.anchorNode) && said.contains(picked.focusNode) ? picked.toString().replace(/\s+/g, " ").trim() : "";
+  const words = part || wordsOnly(c.body) || tr("an image");
+  replying = { task: state.task, name: by.name, mine: by.id === "me", words: words.length > 160 ? words.slice(0, 159).trimEnd() + "…" : words };
+  renderReplying();
+  // Its agent answers a reply, unless the user takes the mention out.
+  if (agents.includes(by.id) && !mentioned(box.value).includes(by.id)) {
+    box.value = `@${by.id} ${box.value}`;
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+  closeMentions();
+  $("#p-comment-form").scrollIntoView({ block: "nearest" });
+}
+
+function renderReplying() {
+  if (replying && replying.task !== state.task) replying = null;
+  $("#p-replying").hidden = !replying;
+  $("#p-replying").replaceChildren(...(replying ? [el("span", { class: "quoted" }, el("b", {}, tr("Reply to {0}", replying.name)), " ", replying.words),
+    el("button", { type: "button", class: "ghost", title: tr("Cancel the reply"), "aria-label": tr("Cancel the reply"),
+                   onclick: () => { replying = null; renderReplying(); $("#p-comment").focus(); } }, icon("close"))] : []));
+}
+
+// Markdown's marks are escaped by leaving them out: the quote is plain words already.
+// The user is `me` in it, as on their comments: to an agent that reads it, "You" would be itself.
+const quoteOf = (r) => `> **${r.mine ? "me" : r.name}:** ${r.words.replace(/[`*[\]<>|]/g, "")}\n\n`;
+
+// A click on a reply's quote goes to the comment it is from: the last one before it with those words.
+function linkQuote(body, c, comments) {
+  const quote = body.firstElementChild;
+  const name = quote?.matches("blockquote") && quote.querySelector("strong, b");
+  if (!name) return;
+  if (name.textContent === "me:") name.textContent = tr("You") + ":";
+  // Compared without the marks a quote loses, or its rendering takes for emphasis.
+  const plain = (s) => s.replace(/[`*_[\]<>|]/g, "");
+  const words = plain(quote.textContent.replace(/^[^:]*:\s*/, "").replace(/…$/, "")).trim();
+  const from = comments.filter((o) => o.id < c.id && words && plain(wordsOnly(o.body)).includes(words)).pop();
+  if (!from) return;
+  quote.classList.add("linked");
+  quote.title = tr("Go to this comment");
+  quote.addEventListener("click", () => {
+    const node = document.querySelector(`[data-comment="${from.id}"]`);
+    node?.scrollIntoView({ block: "center", behavior: calm() ? "auto" : "smooth" });
+    node?.classList.remove("flash");
+    requestAnimationFrame(() => node?.classList.add("flash"));
+  });
+}
 
 // Colors @claude and @gemini in a rendered comment, except in code and links.
 function markMentions(body) {
@@ -2136,7 +2205,9 @@ $("#p-comment-form").addEventListener("submit", async (e) => {
   if ((!body && !pending.length) || !panelTask) return;
   try {
     const task = key(panelTask);
-    await api("POST", `/tasks/${panelTask.id}/comments`, { body, images: pending });
+    await api("POST", `/tasks/${panelTask.id}/comments`, { body: replying ? quoteOf(replying) + body : body, images: pending });
+    replying = null;
+    renderReplying();
     // Only here: a mention in an agent's comment starts nothing.
     for (const a of mentioned(body)) startRun(a, task, "mention");
     if (fresh === panelTask.id) fresh = null;

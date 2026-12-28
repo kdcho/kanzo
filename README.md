@@ -162,12 +162,14 @@ On Windows and macOS, **Hand to agent**, the terminal icon on a card or the butt
 
 The first time, it asks which of this computer's git repos the project is, or for a folder's path; **Change repo…** in the same menu picks another. Each computer remembers its own, under `[folders]` in `config.toml`. One that joined another board opens agents itself, in its own repos.
 
-Dragging a card to `todo` offers the same: drop it on the agent that last worked on it, on the other one, or on **Move to todo**, which starts nothing. An agent that refined or discussed the task goes on in that chat; the menu also has a new one. Kanzo can't continue a chat that Gemini began in a terminal.
+Dragging a card to `todo` offers the same: drop it on the agent that last worked on it, on the other one, or on **Move to todo**, which starts nothing. An agent that refined or discussed the task goes on in that chat; the menu also has a new one.
 
 ## Talk to agents in the comments
 
 Write `@claude` or `@gemini` in a comment, and that agent reads the task and answers there, with no window to keep an eye on. Mention it again and it continues the same chat. **Hand to agent** on a task in refinement works this way too.
 
+- **Reply** on a comment quotes it, or the part of it you selected, and mentions its agent.
+- **One chat per agent and task:** refining, the work in a terminal and later mentions continue the same one, until you pick a new chat.
 - **Only you start one:** a mention in an agent's comment does nothing. One agent runs at a time, the others wait, and one still going after 20 minutes is stopped.
 - **What it can do:** read the project's repo and update the task, not change files or run commands. Gemini can also read outside the repo, except folders like `~/.ssh`.
 - **Where:** on the computer whose board page you write on, Windows or macOS, with that computer's repos and logins. Each computer has its own chats.

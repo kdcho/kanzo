@@ -1,3 +1,7 @@
+## 0.4.3+refinement.8
+
+**Reply** on a comment quotes it, or the part selected in it, and mentions the agent that wrote it. A click on the quote goes to the comment. An agent has one name in the chat, with "in the terminal" on what it wrote there, and Kanzo now also continues a chat that Gemini began in a terminal.
+
 ## 0.4.3+refinement.7
 
 A task's comments read as a chat: yours on the right, each agent on the left with its name and color, in larger text. Typing `@` suggests the agents, and the task's panel is wider.
