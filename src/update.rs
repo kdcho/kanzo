@@ -33,7 +33,18 @@ fn curl(url: &str) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
+/// This is a local build with the refinement column: an official release would replace it and
+/// hide that column. `KANZO_RELEASES_URL` still allows a release of one's own.
+pub const LOCAL_BUILD: &str = "this is a local build of Kanzo with the refinement column; update it from its source";
+
+fn local_build() -> bool {
+    !cfg!(test) && std::env::var_os("KANZO_RELEASES_URL").is_none()
+}
+
 pub fn latest(now: bool) -> Option<String> {
+    if local_build() {
+        return None;
+    }
     let mut cached = LATEST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, version)) = &*cached
         && !now
@@ -70,6 +81,9 @@ pub fn newer(version: &str) -> bool {
 }
 
 pub fn install() -> Result<PathBuf, String> {
+    if local_build() {
+        return Err(LOCAL_BUILD.into());
+    }
     let exe = program().map_err(|e| e.to_string())?;
     let dir = install_dir(&exe)?;
     let ext = if cfg!(windows) { "ps1" } else { "sh" };

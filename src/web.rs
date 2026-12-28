@@ -201,6 +201,7 @@ fn router(home: Home, guard: Arc<Guard>, shutdown: CancellationToken, push: Arc<
         .route("/api/tasks/move", post(move_tasks))
         .route("/api/tasks/{id}", get(get_task).patch(update_task).delete(delete_task))
         .route("/api/tasks/{id}/move", post(move_task))
+        .route("/api/tasks/{id}/refine", post(refine_again))
         .route("/api/tasks/{id}/comments", post(add_comment))
         .route("/api/comments/{id}", delete(delete_comment))
         .route("/api/images", post(save_image).layer(DefaultBodyLimit::max(IMAGE_LIMIT)))
@@ -770,6 +771,7 @@ async fn create_task(State(home): Shared, Json(t): Json<NewTask>) -> Response {
 #[serde(untagged)]
 enum Settings {
     Backlog { backlog: bool },
+    Refinement { refinement: bool },
     Closed { closed: bool },
     Property { property: String, visible: bool },
     EventsKept { events_kept: i64 },
@@ -778,6 +780,7 @@ enum Settings {
 async fn update_settings(State(home): Shared, Json(r): Json<Settings>) -> Response {
     with_store(home, move |_, s| match r {
         Settings::Backlog { backlog } => s.set_column(store::BACKLOG, backlog),
+        Settings::Refinement { refinement } => s.set_column(store::REFINEMENT, refinement),
         Settings::Closed { closed } => s.set_column(store::CLOSED, closed),
         Settings::Property { property, visible } => s.set_property(&property, visible),
         Settings::EventsKept { events_kept } => s.set_events_kept(events_kept),
@@ -851,6 +854,11 @@ struct Move {
 
 async fn move_task(State(home): Shared, Path(id): Path<i64>, Json(m): Json<Move>) -> Response {
     with_store(home, move |_, s| s.move_task(id, &m.status, m.before)).await
+}
+
+/// The user sends a task in refinement back to the agents, or takes it from one that stopped.
+async fn refine_again(State(home): Shared, Path(id): Path<i64>) -> Response {
+    with_store(home, move |_, s| s.refine_again(id)).await
 }
 
 #[derive(Deserialize)]

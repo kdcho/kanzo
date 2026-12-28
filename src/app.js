@@ -1067,8 +1067,8 @@ function urlChip(t) {
     icon("url"), t.url.split("/")[2].replace(/^www\./, ""));
 }
 
-// Who took a task in doing, like an agent, and when it last changed: one that died leaves a
-// card that only gets older. The server clears the name when the task leaves doing.
+// Who took a task in doing or refinement, like an agent, and when it last changed: one that died
+// leaves a card that only gets older. The server clears the name when the task leaves the column.
 function takenChip(t) {
   return t.taken_by ? el("span", { class: "taken", title: tr("Taken by {0}", t.taken_by) }, t.taken_by, " · ", ago(t.updated_at)) : null;
 }
@@ -1207,9 +1207,11 @@ async function spread(group, grabbed, from, place) {
 // In the list, a row: no drag to reorder, since a sorted list has no one position to drop into.
 function card(t, showProject, row) {
   // An agent handed it to you: said in words too, not only in the border and tint.
+  const refined = t.status === "refinement";
   const escalated = t.escalated
-    ? el("span", { class: "escalated-mark", title: tr("An agent asks you to look; moving the task clears it") },
-        icon("flag"), tr("Escalated"))
+    ? el("span", { class: "escalated-mark", title: refined ? tr("An agent refined it or has questions: move it to todo, or open it to refine it again")
+                                                           : tr("An agent asks you to look; moving the task clears it") },
+        icon("flag"), refined ? tr("Needs your OK") : tr("Escalated"))
     : null;
   const node = el("div", { class: "card" + (row ? " row" : "") + (state.task === t.id ? " open" : "") + (t.waiting_on ? " waiting" : "") + (t.escalated ? " escalated" : "") + (state.selected.has(t.id) ? " selected" : ""),
                            draggable: row ? null : "true", "data-id": t.id,
@@ -1479,6 +1481,7 @@ async function refreshTask() {
   status.replaceChildren(...statuses.map((s) => el("option", { value: s }, s)));
   if (!statuses.includes(task.status)) status.append(el("option", { value: task.status }, task.status));
   status.value = task.status;
+  $("#p-refine-row").hidden = task.status !== "refinement" || !(task.escalated || task.taken_by);
   $("#p-human").checked = task.human;
   $("#p-priority").value = priorityLabel(task);
   $("#p-waits-links").replaceChildren(...waits_on.map(taskLink));
@@ -1680,6 +1683,14 @@ $("#p-desc-view").addEventListener("mousedown", (e) => { if (e.target.closest("a
 $("#p-desc-view").addEventListener("focus", editDesc);
 
 $("#p-status").addEventListener("change", (e) => patchTask({ status: e.target.value }));
+$("#p-refine").addEventListener("click", async () => {
+  if (!panelTask) return;
+  try {
+    await api("POST", `/tasks/${panelTask.id}/refine`);
+    await refreshTask();
+    loadBoard();
+  } catch (e) { toast(e.message); refreshTask(); }
+});
 $("#p-priority").addEventListener("change", (e) => patchTask({ priority: e.target.value }));
 $("#p-human").addEventListener("change", (e) => patchTask({ human: e.target.checked }));
 
@@ -2335,6 +2346,7 @@ $("#settings").addEventListener("click", toggleSettingsMenu);
 function openSettings(section = "board") {
   closeMenu();
   $("#settings-backlog").checked = state.board?.statuses.includes("backlog") ?? false;
+  $("#settings-refinement").checked = state.board?.statuses.includes("refinement") ?? false;
   $("#settings-closed").checked = state.board?.statuses.includes("closed") ?? false;
   // A board on an older version sends no events_kept.
   $("#settings-events-kept").value = state.board?.events_kept ?? 1000;
@@ -2388,6 +2400,7 @@ async function saveSetting(box, fields) {
   } catch (err) { box.checked = !box.checked; toast(err.message); }
 }
 $("#settings-backlog").addEventListener("change", (e) => saveSetting(e.target, { backlog: e.target.checked }));
+$("#settings-refinement").addEventListener("change", (e) => saveSetting(e.target, { refinement: e.target.checked }));
 $("#settings-closed").addEventListener("change", (e) => saveSetting(e.target, { closed: e.target.checked }));
 $("#settings-events-kept").addEventListener("change", async (e) => {
   try {

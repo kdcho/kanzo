@@ -1,3 +1,9 @@
+## 0.4.3+refinement.1
+
+A local build of Kanzo, from the code after 0.4.3.
+
+Turn on a Refinement column in Settings: agents take rough tasks there with `refine_task`, make them clear, and leave them for you to approve.
+
 ## 0.4.3
 
 ### New features

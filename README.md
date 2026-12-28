@@ -156,6 +156,17 @@ Turn on Backlog in Settings for a column agents leave alone, until you move its 
   <img alt="The board with the Backlog column on, left of Todo" src="docs/img/backlog-light.jpg">
 </picture>
 
+## Refine rough tasks first
+
+> [!TIP]
+> **Just ask your agent:** *"refine the next kanzo task."*
+
+Turn on Refinement in Settings for a column between backlog and `todo`, for tasks you jot down and an agent makes clear.
+
+- **The agent** takes one with `refine_task`, the top one or one you name, reads the code, rewrites the task with acceptance criteria and open questions, and hands it back. It doesn't start the work.
+- **You** see **Needs your OK** on the card, and a notification if they're on. Move it to `todo` to approve it: agents can't. Or comment, then press **Refine again** in its panel for another round.
+- **A card an agent has** says who, and no other agent takes it. If that agent stopped, **Refine again** frees it.
+
 ## Close a task without deleting it
 
 > [!TIP]
