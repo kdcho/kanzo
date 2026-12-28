@@ -360,6 +360,7 @@ html:not([data-hide~="waiting"]) .card.waiting:not(:hover) { opacity: .6; }
 .props { display: grid; grid-template-columns: 96px 1fr; gap: 8px 12px; align-items: center; color: var(--muted); }
 .props select { width: auto; padding: 4px 30px 4px 12px; border-radius: 99px; text-transform: capitalize; }
 .props span { color: var(--text); }
+#p-hand { padding: 5px 12px; font-size: 13px; white-space: nowrap; }
 .props > [data-prop], .props > #p-refine-row { display: contents; }
 [data-hide~="description"] .desc, [data-hide~="description"] [data-prop="description"],
 [data-hide~="tags"] [data-prop="tags"], [data-hide~="url"] [data-prop="url"],
@@ -638,6 +639,7 @@ html:not(.ready) aside { visibility: hidden; }
     <span class="key mono" id="p-key"></span>
     <span id="p-project"></span>
     <span class="spacer"></span>
+    <button class="btn" id="p-hand" aria-haspopup="menu" hidden>Hand to agent</button>
     <button class="ghost danger" id="p-delete" title="Delete task" aria-label="Delete task"><span class="icon" data-icon="trash"></span></button>
     <button class="ghost" id="p-wide" title="Full width" aria-label="Full width"><span class="icon" data-icon="expand"></span></button>
     <button class="ghost" id="p-close" title="Close (Esc)" aria-label="Close"><span class="icon" data-icon="close"></span></button>

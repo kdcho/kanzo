@@ -156,6 +156,15 @@ Turn on Backlog in Settings for a column agents leave alone, until you move its 
   <img alt="The board with the Backlog column on, left of Todo" src="docs/img/backlog-light.jpg">
 </picture>
 
+## Hand a task to an agent yourself
+
+On Windows and macOS, **Hand to agent** in a task's panel opens Claude Code or Gemini (Google's Antigravity CLI, `agy`) in a terminal, in the project's folder, on that task. Nothing starts without the click. Set each project's folder at the end of `config.toml`, on the computer you click on. One that joined another board needs its own, as its agents run there:
+
+```toml
+[folders]
+api = 'C:\code\api'    # or '~/code/api'
+```
+
 ## Refine rough tasks first
 
 > [!TIP]

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
@@ -35,6 +36,10 @@ mcp_http = true
 # The editor that file:/// links in tasks open in, as a full path. Without it,
 # macOS uses your default text editor, and other systems can't open them.
 # editor = "/usr/local/bin/cursor"
+
+# Where each project's code is on this computer, for "Hand to agent". Keep this at the end.
+# [folders]
+# api = 'C:\code\api'    # or '~/code/api'
 "#;
 
 const GITIGNORE: &str = "\
@@ -65,6 +70,8 @@ pub struct Config {
     pub mcp_http: bool,
     pub editor: Option<PathBuf>,
     pub hosts: Vec<String>,
+    /// Each project's folder on this computer, for "Hand to agent"; see `Home::folders`.
+    pub folders: BTreeMap<String, PathBuf>,
 }
 
 impl Default for Config {
@@ -76,6 +83,7 @@ impl Default for Config {
             mcp_http: true,
             editor: None,
             hosts: Vec::new(),
+            folders: BTreeMap::new(),
         }
     }
 }
@@ -119,6 +127,18 @@ impl Home {
 
         home.store()?.migrate()?;
         Ok(home)
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.dir.join("config.toml")
+    }
+
+    /// Read again each time, so a folder set while the board runs counts at once.
+    pub fn folders(&self) -> Result<BTreeMap<String, PathBuf>> {
+        let path = self.config_path();
+        let text = fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        let config: Config = toml::from_str(&text).with_context(|| format!("{} is not valid", path.display()))?;
+        Ok(config.folders)
     }
 
     pub fn db_path(&self) -> PathBuf {

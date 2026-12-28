@@ -699,7 +699,7 @@ function closeMenu() {
 
 // A click on a menu's own button is left to toggle it.
 document.addEventListener("mousedown", (e) => {
-  if (!e.target.closest(".menu, .nav .more, #settings, #network, #network-menu, .project-pick")) closeMenu();
+  if (!e.target.closest(".menu, .nav .more, #settings, #network, #network-menu, .project-pick, #p-hand")) closeMenu();
 });
 document.addEventListener("mousedown", (e) => {
   if (state.task && e.button === 0 && !e.target.closest("#panel, .card, .menu, .search-dialog")) closeTask();
@@ -1481,6 +1481,7 @@ async function refreshTask() {
   status.replaceChildren(...statuses.map((s) => el("option", { value: s }, s)));
   if (!statuses.includes(task.status)) status.append(el("option", { value: task.status }, task.status));
   status.value = task.status;
+  $("#p-hand").hidden = !agents.length || task.human || ["done", "closed"].includes(task.status);
   $("#p-refine-row").hidden = task.status !== "refinement" || !(task.escalated || task.taken_by);
   $("#p-human").checked = task.human;
   $("#p-priority").value = priorityLabel(task);
@@ -1514,6 +1515,35 @@ async function deleteComment(c) {
     await refreshTask();
     loadBoard();
   } catch (err) { toast(err.message); }
+}
+
+// The agents this computer can open a terminal with. None for a guest, whose click would open
+// one on the board's computer, or on a system Kanzo can't do it on.
+let agents = [];
+const AGENT_NAMES = { claude: "Claude", gemini: "Gemini" };
+api("GET", "/agents", null, "local").then((found) => {
+  agents = Array.isArray(found) ? found : [];
+  if (panelTask) refreshTask();
+}).catch(() => {});
+
+$("#p-hand").addEventListener("click", () => {
+  if (!panelTask || !toggleMenu("$hand")) return;
+  const task = key(panelTask);
+  const menu = el("div", { class: "menu", role: "menu", "aria-label": tr("Hand to agent"), tabindex: "-1" },
+    ...agents.map((a) => el("button", { type: "button", role: "menuitem", onclick: () => handTo(a, task) }, AGENT_NAMES[a] || a)));
+  document.body.append(menu);
+  const r = $("#p-hand").getBoundingClientRect();
+  menu.style.top = `${r.bottom + 4}px`;
+  menu.style.left = `${Math.max(8, Math.min(r.left, innerWidth - menu.offsetWidth - 8))}px`;
+  menu.querySelector("button")?.focus();
+});
+
+async function handTo(agent, task) {
+  closeMenu();
+  try {
+    await api("POST", "/agents", { agent, task }, "local");
+    toast(tr("{0} opens in a terminal with {1}", AGENT_NAMES[agent] || agent, task));
+  } catch (e) { toast(e.message); }
 }
 
 // Changed in place, so a button that has the focus keeps it.

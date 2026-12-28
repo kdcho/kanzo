@@ -1,3 +1,4 @@
+mod agents;
 mod connect;
 mod export;
 mod home;

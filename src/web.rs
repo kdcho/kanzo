@@ -238,6 +238,13 @@ fn router(home: Home, guard: Arc<Guard>, shutdown: CancellationToken, push: Arc<
         )
         // The files are on this computer, whichever board the task is on.
         .route("/api/open", post(open_file).route_layer(middleware::from_fn_with_state(guard.clone(), this_computer)))
+        // Agents run on the computer the user clicks on, whichever board the task is on.
+        .route(
+            "/api/agents",
+            get(|| async { Json(crate::agents::available()) })
+                .post(hand_to_agent)
+                .route_layer(middleware::from_fn_with_state(guard.clone(), this_computer)),
+        )
         .route("/remote/{*path}", any(remote))
         .merge(board)
         .merge(notifications)
@@ -1014,6 +1021,19 @@ struct OpenFile {
 
 async fn open_file(State(home): Shared, Json(o): Json<OpenFile>) -> Reply {
     blocking(move || home.open_file(&o.path)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({})).into_response())
+}
+
+#[derive(Deserialize)]
+struct Handover {
+    agent: crate::agents::Agent,
+    task: String,
+}
+
+async fn hand_to_agent(State(home): Shared, Json(h): Json<Handover>) -> Reply {
+    blocking(move || crate::agents::hand(&home, h.agent, &h.task))
+        .await?
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({})).into_response())
 }
 

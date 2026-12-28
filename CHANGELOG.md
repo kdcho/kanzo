@@ -1,3 +1,7 @@
+## 0.4.3+refinement.2
+
+On Windows and macOS, **Hand to agent** in a task's panel opens Claude or Gemini in a terminal on that task, in the folder `config.toml` sets for the project.
+
 ## 0.4.3+refinement.1
 
 A local build of Kanzo, from the code after 0.4.3.
