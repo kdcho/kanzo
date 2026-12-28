@@ -22,7 +22,15 @@ pub enum Agent {
 impl Agent {
     pub const ALL: [Agent; 2] = [Agent::Claude, Agent::Gemini];
 
-    fn name(self) -> &'static str {
+    /// As in a mention, and the name on its comments.
+    pub fn id(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude",
+            Agent::Gemini => "gemini",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
         match self {
             Agent::Claude => "Claude",
             Agent::Gemini => "Gemini",
@@ -31,7 +39,7 @@ impl Agent {
 
     /// Its command, and the options that open a session on a first prompt and leave it open.
     /// Gemini comes with Google's Antigravity CLI.
-    fn cli(self, key: &str) -> (&'static str, Vec<String>) {
+    pub fn cli(self, key: &str) -> (&'static str, Vec<String>) {
         match self {
             Agent::Claude => ("claude", vec!["--name".into(), key.into()]),
             Agent::Gemini => ("agy", vec!["--prompt-interactive".into()]),
@@ -65,19 +73,28 @@ fn prompt(key: &str) -> String {
     )
 }
 
-fn windows_terminal(terminal: &Path, agent: Agent, exe: &Path, folder: &Path, key: &str) -> Command {
+/// What the terminal runs: the task as a first prompt, or a chat the agent already had on it.
+fn session_args(agent: Agent, key: &str, chat: Option<&str>) -> Vec<String> {
+    match (chat, agent) {
+        (Some(id), Agent::Claude) => vec!["--resume".into(), id.into()],
+        (Some(id), Agent::Gemini) => vec!["--conversation".into(), id.into()],
+        (None, _) => agent.cli(key).1.into_iter().chain([prompt(key)]).collect(),
+    }
+}
+
+fn windows_terminal(terminal: &Path, exe: &Path, folder: &Path, key: &str, args: &[String]) -> Command {
     let mut cmd = Command::new(terminal);
     cmd.args(["--window", "new", "--startingDirectory"]).arg(folder);
-    cmd.args(["--title", key, "--suppressApplicationTitle"]).arg(exe).args(agent.cli(key).1).arg(prompt(key));
+    cmd.args(["--title", key, "--suppressApplicationTitle"]).arg(exe).args(args);
     cmd
 }
 
 /// macOS's Terminal has no option for a command, but runs a `.command` file, in the user's own
 /// login shell, so with the PATH they set there: Kanzo's service has a shorter one. It deletes itself.
-fn mac_script(agent: Agent, folder: &Path, key: &str) -> String {
+fn mac_script(agent: Agent, folder: &Path, args: &[String]) -> String {
     let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-    let (cli, options) = agent.cli(key);
-    let args: Vec<String> = options.iter().chain([&prompt(key)]).map(|a| quote(a)).collect();
+    let (cli, _) = agent.cli("");
+    let args: Vec<String> = args.iter().map(|a| quote(a)).collect();
     format!(
         "#!/bin/sh\nrm -f -- \"$0\"\ncd -- {} || exit 1\n\
          command -v {cli} >/dev/null 2>&1 || {{ echo '{} needs {cli}, which is not installed.'; exit 1; }}\n\
@@ -88,9 +105,9 @@ fn mac_script(agent: Agent, folder: &Path, key: &str) -> String {
     )
 }
 
-fn mac_terminal(agent: Agent, folder: &Path, key: &str) -> std::io::Result<Command> {
+fn mac_terminal(agent: Agent, folder: &Path, key: &str, args: &[String]) -> std::io::Result<Command> {
     let file = std::env::temp_dir().join(format!("kanzo-{}.command", key.replace('#', "-")));
-    std::fs::write(&file, mac_script(agent, folder, key))?;
+    std::fs::write(&file, mac_script(agent, folder, args))?;
     #[cfg(unix)]
     std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     let mut cmd = Command::new("open");
@@ -181,11 +198,9 @@ pub fn repos(home: &Home) -> Result<BTreeSet<PathBuf>, String> {
     Ok(repos_under(dirs::home_dir(), &chosen, 4))
 }
 
-pub fn hand(home: &Home, agent: Agent, key: &str) -> Result<(), String> {
+/// The folder agents work in for a task, which its project's repo is in.
+pub fn folder_of(home: &Home, key: &str) -> Result<PathBuf, String> {
     let project = project_of(key)?;
-    if !available().contains(&agent) {
-        return Err("handing a task to an agent works on Windows and macOS only".into());
-    }
     let folders = home.folders().map_err(|e| format!("{e:#}"))?;
     let folder = folders
         .get(project)
@@ -194,15 +209,38 @@ pub fn hand(home: &Home, agent: Agent, key: &str) -> Result<(), String> {
     if !folder.is_absolute() || !folder.is_dir() {
         return Err(format!("{} is not a folder on this computer", folder.display()));
     }
+    Ok(folder)
+}
+
+pub fn hand(home: &Home, agent: Agent, key: &str) -> Result<(), String> {
+    let folder = folder_of(home, key)?;
+    open(agent, &folder, key, &session_args(agent, key, None))
+}
+
+/// Opens the chat an agent had on a task, to go on with it there.
+pub fn resume(agent: Agent, key: &str, session: &str, folder: &Path) -> Result<(), String> {
+    project_of(key)?;
+    // It comes from the agent's own output, and goes on a command line.
+    if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || session.starts_with('-')
+    {
+        return Err(format!("{} has no chat on {key} here", agent.name()));
+    }
+    open(agent, folder, key, &session_args(agent, key, Some(session)))
+}
+
+fn open(agent: Agent, folder: &Path, key: &str, args: &[String]) -> Result<(), String> {
+    if !available().contains(&agent) {
+        return Err("opening an agent in a terminal works on Windows and macOS only".into());
+    }
     let mut cmd = if cfg!(target_os = "macos") {
-        mac_terminal(agent, &folder, key).map_err(|e| format!("cannot open a terminal: {e}"))?
+        mac_terminal(agent, folder, key, args).map_err(|e| format!("cannot open a terminal: {e}"))?
     } else {
         let path = std::env::var_os("PATH").unwrap_or_default();
         let (cli, _) = agent.cli(key);
         let exe = connect::find(cli, &path)
             .ok_or_else(|| format!("{} needs `{cli}`, which isn't installed", agent.name()))?;
         let terminal = connect::find("wt", &path).ok_or("Windows Terminal isn't installed")?;
-        windows_terminal(&terminal, agent, &exe, &folder, key)
+        windows_terminal(&terminal, &exe, folder, key, args)
     };
     let mut child = cmd
         .stdin(Stdio::null())
@@ -231,8 +269,9 @@ mod tests {
     #[test]
     fn each_agent_opens_in_the_folder_on_the_task() {
         for (agent, option) in [(Agent::Claude, "--name"), (Agent::Gemini, "--prompt-interactive")] {
+            let args = session_args(agent, "api#12", None);
             let cmd =
-                windows_terminal(Path::new("wt"), agent, Path::new("agent.exe"), Path::new("C:/code/my api"), "api#12");
+                windows_terminal(Path::new("wt"), Path::new("agent.exe"), Path::new("C:/code/my api"), "api#12", &args);
             let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
             let exe = args.iter().position(|a| *a == "agent.exe").unwrap();
             assert_eq!(args[..4], ["--window", "new", "--startingDirectory", "C:/code/my api"]);
@@ -251,7 +290,7 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         let run = |agent: Agent| {
             let file = dir.path().join("kanzo.command");
-            std::fs::write(&file, mac_script(agent, &folder, "api#12")).unwrap();
+            std::fs::write(&file, mac_script(agent, &folder, &session_args(agent, "api#12", None))).unwrap();
             let path = format!("{}:/usr/bin:/bin", dir.path().display());
             let out = Command::new("/bin/sh").arg(&file).env("PATH", path).output().unwrap();
             assert!(!file.exists());
@@ -278,9 +317,7 @@ mod tests {
     fn choosing_a_repo_is_remembered_and_keeps_the_rest_of_the_config() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::open(dir.path().join("kanzo")).unwrap();
-        if !available().is_empty() {
-            assert!(hand(&home, Agent::Claude, "api#1").unwrap_err().contains("choose the repo of api"));
-        }
+        assert!(hand(&home, Agent::Claude, "api#1").unwrap_err().contains("choose the repo of api"));
         let before = std::fs::read_to_string(home.config_path()).unwrap();
         let repo = dir.path().join("my 'api'");
         std::fs::create_dir(&repo).unwrap();

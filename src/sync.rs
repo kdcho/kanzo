@@ -137,8 +137,10 @@ pub fn sync(home: &Home, keep: Option<Keep>, prompt: bool) -> Result<String> {
         // in the board stays too: taking it out would delete the file on machines with an older Kanzo
         // when they pull, and a Pi would forget its listen.
         // push.json and its temporary copy hold this computer's push key and browsers.
+        // chats.json names chats that only this computer has.
         let (share, push) = (format!(":(exclude){}", crate::share::FILE), format!(":(exclude){}*", crate::push::FILE));
-        git(&["add", "--all", "--", ".", ":(exclude)config.toml", &share, &push])?;
+        let chats = ":(exclude)chats.*".to_string();
+        git(&["add", "--all", "--", ".", ":(exclude)config.toml", &share, &push, &chats])?;
         if lock.is_some() { String::new() } else { format!("\n{NO_LOCKS}") }
     };
     if !git_ok(&["diff", "--cached", "--quiet"]) {
@@ -339,12 +341,14 @@ mod tests {
         crate::push::Push::load(&pi).public_key().unwrap();
         // As a write that failed halfway would leave it.
         std::fs::write(pi.dir.join(format!("{}.tmp", crate::push::FILE)), "{}").unwrap();
+        std::fs::write(pi.dir.join(crate::runs::FILE), "{}").unwrap();
         pi.store().unwrap().create_project("pi", "", None).unwrap();
         sync(&pi, None, false).unwrap();
         sync(&laptop, None, false).unwrap();
 
         assert_eq!(laptop.store().unwrap().list_projects().unwrap()[0].slug, "pi");
-        assert!(!git(&pi.dir, false, &["ls-files"]).unwrap().contains(crate::push::FILE));
+        let files = git(&pi.dir, false, &["ls-files"]).unwrap();
+        assert!(!files.contains(crate::push::FILE) && !files.contains(crate::runs::FILE), "{files}");
         assert!(!laptop.dir.join(crate::push::FILE).exists());
     }
 

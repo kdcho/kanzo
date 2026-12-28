@@ -158,9 +158,18 @@ Turn on Backlog in Settings for a column agents leave alone, until you move its 
 
 ## Hand a task to an agent yourself
 
-On Windows and macOS, **Hand to agent**, the terminal icon on a card or the button in its panel, opens Claude Code or Gemini (Google's Antigravity CLI, `agy`) in a terminal, in the project's repo, on that task. Nothing starts without the click.
+On Windows and macOS, **Hand to agent**, the terminal icon on a card or the button in its panel, opens Claude Code or Gemini (Google's Antigravity CLI, `agy`) in a terminal, in the project's repo, on that task. A task in refinement needs no terminal: see below. Nothing starts without the click.
 
 The first time, it asks which of this computer's git repos the project is, or for a folder's path; **Change repo…** in the same menu picks another. Each computer remembers its own, under `[folders]` in `config.toml`. One that joined another board opens agents itself, in its own repos.
+
+## Talk to agents in the comments
+
+Write `@claude` or `@gemini` in a comment, and that agent reads the task and answers there, with no window to keep an eye on. Mention it again and it continues the same chat. **Hand to agent** on a task in refinement works this way too.
+
+- **Only you start one:** a mention in an agent's comment does nothing. One agent runs at a time, the others wait, and one still going after 20 minutes is stopped.
+- **What it can do:** read the project's repo and update the task, not change files or run commands. Gemini can also read outside the repo, except folders like `~/.ssh`.
+- **Where:** on the computer whose board page you write on, Windows or macOS, with that computer's repos and logins. Each computer has its own chats.
+- **In the task:** what the agent is doing, **Stop**, and **Open Claude's chat in a terminal**, to go on with it there.
 
 ## Refine rough tasks first
 

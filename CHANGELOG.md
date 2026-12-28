@@ -1,3 +1,7 @@
+## 0.4.3+refinement.4
+
+A comment of yours with `@claude` or `@gemini` asks that agent, which answers in a comment, with no window. It can read the project's repo and update the task, nothing else, and your next mention continues the same chat. Handing over a task in refinement works this way too. The task shows what the agent is doing, with **Stop**, and opens its chat in a terminal.
+
 ## 0.4.3+refinement.3
 
 **Hand to agent** is on each card too, and asks which repo on this computer a project is, instead of needing it in `config.toml`.

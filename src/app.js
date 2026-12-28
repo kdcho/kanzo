@@ -416,6 +416,7 @@ async function loadBoard() {
     state.changes = board.changes;
     $("#offline").hidden = true;
     render();
+    paintRuns();
     offerNotifications();
   } catch (e) {
     if (request !== boardRequest) return;
@@ -1508,6 +1509,7 @@ async function refreshTask() {
       c.body ? body : null,
       attached.length ? el("div", { class: "thumbs" }, attached.map((i) => thumb(i.file))) : null);
   }));
+  paintRuns();
 }
 
 async function deleteComment(c) {
@@ -1532,8 +1534,84 @@ async function loadAgents() {
     folders = offer.folders || {};
   } catch { agents = []; }
   document.documentElement.classList.toggle("can-hand", agents.length > 0);
+  if (agents.length) $("#p-comment").placeholder = tr("Add a comment, or ask @claude or @gemini");
+  loadRuns();
 }
 loadAgents();
+
+// Agents answering on tasks from this computer, and the chats they have here. See src/runs.rs.
+let runs = [], chats = [], runsShown = "";
+const onBoard = (r) => r.shared === (state.on === "shared");
+const mentioned = (text) => agents.filter((a) => new RegExp(`(^|[^\\w@/.\`-])@${a}(?![\\w-])`, "i").test(text));
+
+async function loadRuns() {
+  if (!agents.length) return;
+  const before = runs;
+  try { ({ runs, chats } = await api("GET", "/agents/runs", null, "local")); } catch { return; }
+  for (const r of before) {
+    // It answered, unless the user stopped it. The panel shows it to someone looking at the task.
+    if (r.state === "running" && !r.stopped && !runs.some((n) => n.id === r.id) && !(panelTask && onBoard(r) && key(panelTask) === r.task)) {
+      toast(tr("{0} answered on {1}", AGENT_NAMES[r.agent], r.task));
+    }
+  }
+  paintRuns();
+}
+
+const lasted = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+
+function paintRuns() {
+  document.querySelectorAll(".card .run-chip").forEach((c) => c.remove());
+  for (const r of runs.filter(onBoard)) {
+    const card = document.querySelector(`.card[data-id="${r.task.split("#")[1]}"]`);
+    const words = { queued: "{0} is next", running: "{0} is working", failed: "{0} stopped" }[r.state];
+    card?.querySelector(".head").after(el("div", { class: "run-chip " + r.state }, el("span", { class: "pulse" }), tr(words, AGENT_NAMES[r.agent])));
+  }
+  const mine = panelTask ? runs.filter((r) => onBoard(r) && r.task === key(panelTask)) : [];
+  const talks = panelTask ? chats.filter((c) => onBoard(c) && c.task === key(panelTask) && !mine.some((r) => r.agent === c.agent && r.state === "running")) : [];
+  // Rebuilt only when something changed, so a button keeps the focus; the time moves on in place.
+  const shown = JSON.stringify([panelTask && key(panelTask), mine.map((r) => [r.id, r.state, r.doing]), talks]);
+  if (shown !== runsShown) {
+    runsShown = shown;
+    $("#p-runs").replaceChildren(...mine.map(runRow), ...talks.map((c) =>
+      el("button", { type: "button", class: "chat-open", onclick: () => openChat(c) }, icon("terminal"), tr("Open {0}'s chat in a terminal", AGENT_NAMES[c.agent]))));
+  }
+  for (const r of mine) {
+    const time = $(`#p-runs [data-run="${r.id}"] .lasted`);
+    if (time) time.textContent = lasted(r.seconds);
+  }
+}
+
+function runRow(r) {
+  const button = (label, onclick) => el("button", { type: "button", class: "btn", onclick }, label);
+  const name = el("b", {}, r.agent);
+  if (r.state === "failed") {
+    return el("div", { class: "run failed", "data-run": r.id }, el("span", { class: "says" }, name, " ", r.error),
+      button(tr("Try again"), () => startRun(r.agent, r.task, r.why)), button(tr("Dismiss"), () => stopRun(r)));
+  }
+  return el("div", { class: "run " + r.state, "data-run": r.id }, el("span", { class: "pulse" }),
+    el("span", { class: "says" }, name, " ", r.state === "queued" ? tr("waits for its turn") : r.doing),
+    r.state === "running" ? el("span", { class: "lasted" }) : null,
+    button(tr("Stop"), () => stopRun(r)));
+}
+
+async function startRun(agent, task, why) {
+  const project = task.split("#")[0];
+  if (!folders[project]) return chooseRepo(project, () => startRun(agent, task, why));
+  try { await api("POST", "/agents/runs", { agent, task, why, shared: state.on === "shared" }, "local"); }
+  catch (e) { toast(e.message); }
+  loadRuns();
+}
+
+async function stopRun(r) {
+  r.stopped = true;
+  try { await api("DELETE", `/agents/runs/${r.id}`, null, "local"); } catch (e) { toast(e.message); }
+  // A stopped agent takes a moment to end.
+  setTimeout(loadRuns, 300);
+}
+
+async function openChat({ agent, task, shared }) {
+  try { await api("POST", "/agents/chat", { agent, task, shared }, "local"); } catch (e) { toast(e.message); }
+}
 
 const canHand = (t) => !t.human && !["done", "closed"].includes(t.status);
 
@@ -1565,7 +1643,13 @@ function toggleHandMenu(button, t) {
 
 $("#p-hand").addEventListener("click", (e) => { if (panelTask) toggleHandMenu(e.currentTarget, panelTask); });
 
+// A rough task is refined on the board, with no window; work on one opens a terminal.
 async function handTo(agent, task) {
+  const t = state.board?.tasks.find((t) => key(t) === task) || panelTask;
+  if (t && key(t) === task && t.status === "refinement") {
+    await startRun(agent, task, "refine");
+    return;
+  }
   try {
     await api("POST", "/agents", { agent, task }, "local");
     toast(tr("{0} opens in a terminal with {1}", AGENT_NAMES[agent] || agent, task));
@@ -1969,7 +2053,10 @@ $("#p-comment-form").addEventListener("submit", async (e) => {
   const body = $("#p-comment").value.trim();
   if ((!body && !pending.length) || !panelTask) return;
   try {
+    const task = key(panelTask);
     await api("POST", `/tasks/${panelTask.id}/comments`, { body, images: pending });
+    // Only here: a mention in an agent's comment starts nothing.
+    for (const a of mentioned(body)) startRun(a, task, "mention");
     if (fresh === panelTask.id) fresh = null;
     drafts.delete(panelTask.id);
     $("#p-comment").value = "";
@@ -2131,6 +2218,7 @@ async function poll() {
     if (state.task) refreshTask();
   }
   if (state.joined && other && other.changes !== state.other?.changes) loadOther();
+  await loadRuns();
   schedulePoll();
 }
 

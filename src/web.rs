@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::home::Home;
 use crate::push::Push;
+use crate::runs::{Ask, Runs};
 use crate::share::{self, Change, Net};
 use crate::store::{self, Error, ImagesOf, Store, TaskPatch};
 use crate::{sync, update};
@@ -209,6 +210,13 @@ fn router(home: Home, guard: Arc<Guard>, shutdown: CancellationToken, push: Arc<
         .route("/api/tasks/{id}/images", post(attach_image))
         .route("/api/sync", get(sync_status).post(sync_now).put(sync_repo))
         .route("/api/settings", patch(update_settings));
+    let runs = Arc::new(Runs::new(home.clone(), push.clone()));
+    let runs = Router::new()
+        .route("/api/agents/runs", get(runs_now).post(ask_agent))
+        .route("/api/agents/runs/{id}", delete(stop_run))
+        .route("/api/agents/chat", post(open_chat))
+        .route_layer(middleware::from_fn_with_state(guard.clone(), this_computer))
+        .layer(Extension(runs));
     // This computer's browsers, wherever its page shows: it pushes what the board it follows escalates.
     let notifications = Router::new()
         .route("/api/push", get(push_key).post(push_add).delete(push_remove))
@@ -252,6 +260,7 @@ fn router(home: Home, guard: Arc<Guard>, shutdown: CancellationToken, push: Arc<
         .route("/remote/{*path}", any(remote))
         .merge(board)
         .merge(notifications)
+        .merge(runs)
         .merge(agents)
         .layer(Extension(guard.clone()))
         .layer(middleware::from_fn_with_state(guard, protect))
@@ -1061,6 +1070,29 @@ async fn hand_to_agent(State(home): Shared, Json(h): Json<Handover>) -> Reply {
     blocking(move || crate::agents::hand(&home, h.agent, &h.task))
         .await?
         .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({})).into_response())
+}
+
+async fn runs_now(Extension(runs): Extension<Arc<Runs>>) -> Reply {
+    Ok(Json(blocking(move || runs.now()).await?).into_response())
+}
+
+async fn ask_agent(Extension(runs): Extension<Arc<Runs>>, Json(ask): Json<Ask>) -> Reply {
+    runs.ask(ask).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({})).into_response())
+}
+
+async fn stop_run(Extension(runs): Extension<Arc<Runs>>, Path(id): Path<u64>) -> Response {
+    runs.stop(id);
+    Json(json!({})).into_response()
+}
+
+async fn open_chat(Extension(runs): Extension<Arc<Runs>>, Json(ask): Json<Ask>) -> Reply {
+    let open = move || {
+        let (session, folder) = runs.chat(&ask)?;
+        crate::agents::resume(ask.agent, &ask.task, &session, &folder)
+    };
+    blocking(open).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({})).into_response())
 }
 

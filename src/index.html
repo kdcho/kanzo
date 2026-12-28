@@ -405,6 +405,23 @@ html:not(.can-hand) .hand { display: none; }
 .comment .remove:hover { color: var(--danger); background: var(--danger-bg); }
 .comment .remove .icon svg { width: 14px; height: 14px; }
 @media (hover: none) { .comment .remove { visibility: visible; } }
+#p-runs { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+#p-runs:not(:empty) { padding: 6px 0 12px; }
+.run { display: flex; align-items: center; gap: 8px; width: 100%; font-size: 13px; color: var(--muted); }
+.run b { color: var(--text); font-weight: 600; }
+.run .says { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.run .lasted { color: var(--faint); font-variant-numeric: tabular-nums; }
+.run .btn { padding: 3px 10px; font-size: 12px; white-space: nowrap; }
+.run.failed .says { color: var(--danger); }
+.pulse { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+.running .pulse { background: #2f9e44; animation: pulse 1.6s ease-in-out infinite; }
+.failed .pulse { background: var(--danger); }
+@keyframes pulse { 50% { opacity: .3; } }
+@media (prefers-reduced-motion: reduce) { .running .pulse { animation: none; } }
+.run-chip { display: flex; align-items: center; gap: 6px; margin-top: 4px; font-size: 12px; font-weight: 500; color: var(--muted); }
+.chat-open { display: inline-flex; align-items: center; gap: 6px; padding: 2px 0; border: 0; background: none; color: var(--muted); font-size: 12px; }
+.chat-open:hover { color: var(--text); }
+.chat-open .icon svg { width: 14px; height: 14px; }
 .comment .who b { color: var(--text); font-weight: 600; }
 .thumbs { display: flex; flex-wrap: wrap; gap: 8px; }
 .thumbs:empty { display: none; }
@@ -672,6 +689,7 @@ html:not(.ready) aside { visibility: hidden; }
     <div class="section" data-prop="comments">
       <h3>Comments <span class="count" id="p-comment-count"></span></h3>
       <div id="p-comments"></div>
+      <div id="p-runs" aria-live="polite"></div>
       <form class="composer" id="p-comment-form">
         <div class="thumbs" id="p-pending"></div>
         <textarea id="p-comment" rows="2" placeholder="Add a comment"></textarea>
