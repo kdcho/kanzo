@@ -172,6 +172,7 @@ Dragging a card to `todo` offers the same: drop it on the agent that last worked
 
 Write `@claude` or `@gemini` in a comment, and that agent reads the task and answers there, with no window to keep an eye on. Mention it again and it continues the same chat. **Hand to agent** on a task in refinement works this way too.
 
+- **Enter** sends a comment, **Shift+Enter** starts a new line.
 - **Reply** on a comment quotes it, or the part of it you selected, and mentions its agent.
 - **One chat per agent and task:** refining, the work in a terminal and later mentions continue the same one, until you pick a new chat.
 - **Only you start one:** a mention in an agent's comment does nothing. One agent runs at a time, the others wait, and one still going after 20 minutes is stopped, or 90 for Claude at work, without the time it waits for you.

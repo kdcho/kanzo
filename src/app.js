@@ -2246,10 +2246,15 @@ $("#p-waits").addEventListener("blur", (e) => {
   if (panelTask && e.target.value !== panelWaits) patchTask({ waits_on: e.target.value });
 });
 
+let sending = false;
+
 $("#p-comment-form").addEventListener("submit", async (e) => {
   e.preventDefault();
+  // A second Enter while the first is on its way must not post it twice.
+  if (sending) return;
   const body = $("#p-comment").value.trim();
   if ((!body && !pending.length) || !panelTask) return;
+  sending = true;
   try {
     const task = key(panelTask);
     await api("POST", `/tasks/${panelTask.id}/comments`, { body: replying ? quoteOf(replying) + body : body, images: pending });
@@ -2269,6 +2274,7 @@ $("#p-comment-form").addEventListener("submit", async (e) => {
     $("#p-comment-form").scrollIntoView({ block: "nearest" });
     loadBoard();
   } catch (err) { toast(err.message); }
+  finally { sending = false; }
 });
 $("#p-comment").addEventListener("input", (e) => {
   if (e.target.value) drafts.set(state.task, e.target.value); else drafts.delete(state.task);
@@ -2332,7 +2338,12 @@ $("#p-comment").addEventListener("keydown", (e) => {
   e.stopPropagation();
 });
 $("#p-comment").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); $("#p-comment-form").requestSubmit(); }
+  // An Enter that picked a mention or ends a composed character doesn't send. An on-screen
+  // keyboard has no Shift+Enter, so there it stays a new line.
+  if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.defaultPrevented) return;
+  if (!e.metaKey && !e.ctrlKey && matchMedia("(pointer: coarse)").matches) return;
+  e.preventDefault();
+  if (!e.repeat) $("#p-comment-form").requestSubmit();
 });
 
 $("#p-delete").addEventListener("click", async () => {

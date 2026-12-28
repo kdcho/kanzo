@@ -1,3 +1,7 @@
+## 0.4.3+refinement.10
+
+Enter sends a comment, and Shift+Enter starts a new line. On a touch screen Enter stays a new line.
+
 ## 0.4.3+refinement.9
 
 Claude does the work on a task without a terminal. It edits the repo and runs its tests and builds, and asks on the task before anything else, with **Allow**, **Always allow** and **Deny**. The task lists the files it changed, and a click compares one in VS Code. A mention on a task that is out of refinement can start work too. Gemini still works in a terminal, as it can't ask.
