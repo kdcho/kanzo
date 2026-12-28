@@ -73,7 +73,8 @@ const CHECKS: [&str; 24] = [
 ];
 
 /// What it always asks about, also where the user's own settings or the mode for edits allow it.
-const ASKS: [&str; 17] = [
+/// Not sed or cp: that mode allows them only in the repo, where Claude may edit anyway.
+const ASKS: [&str; 12] = [
     "rm",
     "rmdir",
     "rd",
@@ -81,11 +82,6 @@ const ASKS: [&str; 17] = [
     "erase",
     "ri",
     "Remove-Item",
-    "mv",
-    "move",
-    "Move-Item",
-    "cp",
-    "sed",
     "git push",
     "git reset",
     "git clean",
@@ -1234,6 +1230,7 @@ mod tests {
         for rule in ["Bash(rm *)", "PowerShell(Remove-Item *)", "Bash(git push)", "Bash(git push *)"] {
             assert!(after("--settings").contains(rule), "{rule}");
         }
+        assert!(!after("--settings").contains("sed"), "reading part of a file is no question");
         let allowed = after("--allowedTools");
         assert!(allowed.contains("Bash(go test *)") && !allowed.contains("git") && !allowed.contains("delete_task"));
         assert!(!args.join(" ").contains("bypass"));

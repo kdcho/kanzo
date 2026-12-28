@@ -1,3 +1,7 @@
+## 0.4.3+refinement.11
+
+Claude no longer asks before it reads, edits or copies files in the repo with `sed` or `cp`. Outside the repo it still does.
+
 ## 0.4.3+refinement.10
 
 Enter sends a comment, and Shift+Enter starts a new line. On a touch screen Enter stays a new line.
