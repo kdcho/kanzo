@@ -351,7 +351,7 @@ html:not([data-hide~="waiting"]) .card.waiting:not(:hover) { opacity: .6; }
 .empty h1 { color: var(--text); font-size: 22px; font-weight: 600; letter-spacing: -.01em; }
 
 .panel {
-  position: fixed; top: 0; right: 0; bottom: 0; width: min(var(--panel-width, 500px), 100vw); background: var(--panel);
+  position: fixed; top: 0; right: 0; bottom: 0; width: min(var(--panel-width, 720px), 100vw); background: var(--panel);
   border-left: 1px solid var(--border); box-shadow: var(--shadow);
   display: flex; flex-direction: column; transform: translateX(100%); transition: transform .18s ease-out;
   z-index: 10;
@@ -414,9 +414,31 @@ html:not(.can-hand) .hand { display: none; }
   display: flex; align-items: center; gap: 8px;
 }
 .section h3 .count { color: var(--faint); font-weight: 400; }
-.comment { padding: 10px 0; }
-.comment:first-child { padding-top: 0; }
-.comment .who { font-size: 12px; color: var(--faint); margin-bottom: 2px; display: flex; align-items: center; gap: 4px; }
+/* A chat: agents on the left in their color, the user on the right in a bubble. */
+#p-comments { display: flex; flex-direction: column; gap: 22px; }
+#p-comments:not(:empty) { padding: 6px 0 18px; }
+.by-claude { --who: #d97757; }
+.by-gemini { --who: #4a86f7; }
+.by-agent { --who: #8a8a83; }
+.by-me { --who: var(--link); }
+.comment { display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 4px 12px; font-size: 15px; line-height: 1.6; }
+.comment > * { grid-column: 2; }
+.avatar {
+  display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; flex: none;
+  background: color-mix(in srgb, var(--who) 22%, transparent); color: color-mix(in srgb, var(--who) 80%, var(--text));
+  font-size: 14px; font-weight: 700; line-height: 1;
+}
+.avatar .icon svg { width: 16px; height: 16px; }
+.comment .avatar { grid-column: 1; grid-row: 1 / span 3; }
+.comment .who { min-height: 30px; font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 8px; }
+.comment .said { padding: 12px 16px; border-radius: 4px 16px 16px; background: var(--card); border: 1px solid var(--border); overflow-wrap: anywhere; }
+.comment.mine { grid-template-columns: minmax(0, 1fr) 30px; padding-left: 15%; }
+.comment.mine > * { grid-column: 1; justify-self: end; }
+.comment.mine .avatar { grid-column: 2; }
+.comment.mine .who { flex-direction: row-reverse; }
+.comment.mine .remove { margin: 0 auto 0 0; }
+.comment.mine .said { border-radius: 16px 4px 16px 16px; border-color: transparent; background: color-mix(in srgb, var(--who) 18%, var(--panel)); }
+.mention { padding: 1px 5px; border-radius: 6px; background: color-mix(in srgb, var(--who) 20%, transparent); color: color-mix(in srgb, var(--who) 75%, var(--text)); font-weight: 600; }
 .comment .remove {
   margin-left: auto; padding: 3px; border: 0; border-radius: 6px; background: none; color: var(--faint);
   visibility: hidden;
@@ -427,8 +449,8 @@ html:not(.can-hand) .hand { display: none; }
 @media (hover: none) { .comment .remove { visibility: visible; } }
 #p-runs { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 #p-runs:not(:empty) { padding: 6px 0 12px; }
-.run { display: flex; align-items: center; gap: 8px; width: 100%; font-size: 13px; color: var(--muted); }
-.run b { color: var(--text); font-weight: 600; }
+.run { display: flex; align-items: center; gap: 12px; width: 100%; font-size: 14px; color: var(--muted); }
+.run b { color: color-mix(in srgb, var(--who) 70%, var(--text)); font-weight: 600; }
 .run .says { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .run .lasted { color: var(--faint); font-variant-numeric: tabular-nums; }
 .run .btn { padding: 3px 10px; font-size: 12px; white-space: nowrap; }
@@ -439,10 +461,10 @@ html:not(.can-hand) .hand { display: none; }
 @keyframes pulse { 50% { opacity: .3; } }
 @media (prefers-reduced-motion: reduce) { .running .pulse { animation: none; } }
 .run-chip { display: flex; align-items: center; gap: 6px; margin-top: 4px; font-size: 12px; font-weight: 500; color: var(--muted); }
-.chat-open { display: inline-flex; align-items: center; gap: 6px; padding: 2px 0; border: 0; background: none; color: var(--muted); font-size: 12px; }
+.chat-open { display: inline-flex; align-items: center; gap: 6px; padding: 2px 0; border: 0; background: none; color: var(--muted); font-size: 13px; }
 .chat-open:hover { color: var(--text); }
 .chat-open .icon svg { width: 14px; height: 14px; }
-.comment .who b { color: var(--text); font-weight: 600; }
+.comment .who b { color: color-mix(in srgb, var(--who) 70%, var(--text)); font-size: 14px; font-weight: 600; }
 .thumbs { display: flex; flex-wrap: wrap; gap: 8px; }
 .thumbs:empty { display: none; }
 #p-images { margin-top: 10px; }
@@ -463,8 +485,12 @@ html:not(.can-hand) .hand { display: none; }
 .composer { position: relative; margin-top: 6px; background: var(--field); border-radius: 20px; }
 .composer textarea {
   display: block; width: 100%; min-height: 84px; max-height: 50vh; resize: none; border: 0; background: none;
-  padding: 12px 52px 12px 16px;
+  padding: 12px 52px 12px 16px; font-size: 15px;
 }
+#p-mentions { top: auto; bottom: calc(100% + 6px); left: 0; right: auto; width: min(340px, 100%); }
+#p-mentions .result { gap: 10px; }
+#p-mentions .title { flex: none; font-weight: 600; }
+#p-mentions .hint { color: var(--muted); font-size: 12px; }
 .composer textarea::placeholder { color: var(--faint); }
 .composer .send {
   position: absolute; right: 8px; bottom: 8px; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 50%;
@@ -712,7 +738,8 @@ html:not(.ready) aside { visibility: hidden; }
       <div id="p-runs" aria-live="polite"></div>
       <form class="composer" id="p-comment-form">
         <div class="thumbs" id="p-pending"></div>
-        <textarea id="p-comment" rows="2" placeholder="Add a comment"></textarea>
+        <textarea id="p-comment" rows="2" placeholder="Add a comment" aria-autocomplete="list" aria-controls="p-mentions"></textarea>
+        <div class="results suggest" id="p-mentions" role="listbox" aria-label="Agents" hidden></div>
         <button class="send" id="p-send" type="submit" title="Send (⌘↵)" aria-label="Send comment" disabled><span class="icon" data-icon="send"></span></button>
       </form>
     </div>

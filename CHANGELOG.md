@@ -1,3 +1,7 @@
+## 0.4.3+refinement.7
+
+A task's comments read as a chat: yours on the right, each agent on the left with its name and color, in larger text. Typing `@` suggests the agents, and the task's panel is wider.
+
 ## 0.4.3+refinement.6
 
 A third theme, **Dark gray**, in Settings under Board: softer than Dark, which is black.

@@ -1543,15 +1543,44 @@ async function refreshTask() {
   $("#p-comments").replaceChildren(...comments.map((c) => {
     const body = el("div", { class: "md" });
     body.innerHTML = markdown(c.body);
+    markMentions(body);
     const attached = images.filter((i) => i.comment_id === c.id);
-    return el("div", { class: "comment" },
-      el("div", { class: "who" }, el("b", {}, c.author), " · ", timeEl(c.created_at),
+    const by = writer(c.author);
+    return el("div", { class: `comment by-${by.id}` + (by.id === "me" ? " mine" : "") },
+      avatar(by),
+      el("div", { class: "who" }, el("b", { title: c.author }, by.name), timeEl(c.created_at),
         el("button", { class: "remove", title: tr("Delete comment"), "aria-label": tr("Delete comment"),
                        onclick: () => deleteComment(c) }, icon("trash"))),
-      c.body ? body : null,
+      c.body ? el("div", { class: "said" }, body) : null,
       attached.length ? el("div", { class: "thumbs" }, attached.map((i) => thumb(i.file))) : null);
   }));
   paintRuns();
+}
+
+// Who wrote a comment. Agents sign with their MCP client's name, like claude-code, or as
+// src/runs.rs posts for them. The user's own say `me`.
+function writer(author) {
+  if (author === "me") return { id: "me", name: tr("You") };
+  if (/^claude/i.test(author)) return { id: "claude", name: author === "claude-code" ? "Claude Code" : author === "claude" ? "Claude" : author };
+  if (/gemini|antigravity/i.test(author)) return { id: "gemini", name: "Gemini" };
+  return { id: "agent", name: author };
+}
+
+const avatar = (by) => el("span", { class: `avatar by-${by.id}`, "aria-hidden": "true" }, by.id === "me" ? icon("human") : by.name[0].toUpperCase());
+
+// Colors @claude and @gemini in a rendered comment, except in code and links.
+function markMentions(body) {
+  const texts = [], walk = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+  while (walk.nextNode()) if (!walk.currentNode.parentElement.closest("code, pre, a")) texts.push(walk.currentNode);
+  for (const text of texts) {
+    const parts = text.data.split(/((?:^|[^\w@/.-])@(?:claude|gemini)(?![\w-]))/i);
+    if (parts.length < 2) continue;
+    text.replaceWith(...parts.flatMap((p, i) => {
+      if (i % 2 === 0) return [p];
+      const at = p.indexOf("@");
+      return [p.slice(0, at), el("span", { class: "mention by-" + p.slice(at + 1).toLowerCase() }, p.slice(at))];
+    }));
+  }
 }
 
 async function deleteComment(c) {
@@ -1625,14 +1654,14 @@ function paintRuns() {
 
 function runRow(r) {
   const button = (label, onclick) => el("button", { type: "button", class: "btn", onclick }, label);
-  const name = el("b", {}, r.agent);
+  const by = writer(r.agent), name = el("b", {}, by.name);
   if (r.state === "failed") {
-    return el("div", { class: "run failed", "data-run": r.id }, el("span", { class: "says" }, name, " ", r.error),
+    return el("div", { class: "run failed by-" + by.id, "data-run": r.id }, avatar(by), el("span", { class: "says" }, name, " ", r.error),
       button(tr("Try again"), () => startRun(r.agent, r.task, r.why)), button(tr("Dismiss"), () => stopRun(r)));
   }
-  return el("div", { class: "run " + r.state, "data-run": r.id }, el("span", { class: "pulse" }),
+  return el("div", { class: `run ${r.state} by-${by.id}`, "data-run": r.id }, avatar(by),
     el("span", { class: "says" }, name, " ", r.state === "queued" ? tr("waits for its turn") : r.doing),
-    r.state === "running" ? el("span", { class: "lasted" }) : null,
+    el("span", { class: "pulse" }), r.state === "running" ? el("span", { class: "lasted" }) : null,
     button(tr("Stop"), () => stopRun(r)));
 }
 
@@ -2116,7 +2145,10 @@ $("#p-comment-form").addEventListener("submit", async (e) => {
     pending = [];
     renderPending();
     fit($("#p-comment"));
+    closeMentions();
     await refreshTask();
+    // The new message pushed the box down: keep both in view.
+    $("#p-comment-form").scrollIntoView({ block: "nearest" });
     loadBoard();
   } catch (err) { toast(err.message); }
 });
@@ -2124,6 +2156,62 @@ $("#p-comment").addEventListener("input", (e) => {
   if (e.target.value) drafts.set(state.task, e.target.value); else drafts.delete(state.task);
   $("#p-send").disabled = !e.target.value.trim() && !pending.length;
   fit(e.target);
+  suggestAgents();
+});
+
+// Typing @ in a comment offers the agents this computer can ask.
+let mentionPicks = [], mentionSelected = 0;
+
+// The @word the cursor is at the end of, or null.
+function mentionAt(box) {
+  const typed = box.value.slice(0, box.selectionStart).match(/(?:^|[^\w@/.`-])@([a-z]*)$/i);
+  return box.selectionStart === box.selectionEnd && typed ? typed[1].toLowerCase() : null;
+}
+
+function suggestAgents() {
+  const word = mentionAt($("#p-comment"));
+  mentionPicks = word === null || !panelTask ? [] : agentsFor(key(panelTask)).filter(({ agent }) => agent.startsWith(word));
+  mentionSelected = 0;
+  $("#p-mentions").hidden = !mentionPicks.length;
+  $("#p-mentions").replaceChildren(...mentionPicks.map(({ agent, resumes }, i) => {
+    const by = writer(agent);
+    return el("button", { type: "button", tabindex: "-1", role: "option", class: "result" + (i ? "" : " selected"), "aria-selected": String(!i),
+                          // The click must not take the focus from the comment.
+                          onmousedown: (e) => e.preventDefault(), onmousemove: () => selectMention(i), onclick: () => pickMention(agent) },
+      avatar(by), el("span", { class: "title" }, "@" + agent), el("span", { class: "hint" }, resumes ? tr("Continues its chat") : tr("Answers here")));
+  }));
+}
+
+function selectMention(i) {
+  mentionSelected = (i + mentionPicks.length) % mentionPicks.length;
+  $("#p-mentions").querySelectorAll(".result").forEach((r, j) => {
+    r.classList.toggle("selected", j === mentionSelected);
+    r.setAttribute("aria-selected", String(j === mentionSelected));
+  });
+}
+
+function pickMention(agent) {
+  const box = $("#p-comment"), end = box.selectionStart;
+  const space = /^\s/.test(box.value.slice(end)) ? "" : " ";
+  box.setRangeText(`@${agent}${space}`, end - mentionAt(box).length - 1, end, "end");
+  box.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+function closeMentions() {
+  mentionPicks = [];
+  $("#p-mentions").hidden = true;
+}
+
+$("#p-comment").addEventListener("blur", closeMentions);
+$("#p-comment").addEventListener("click", suggestAgents);
+$("#p-comment").addEventListener("keydown", (e) => {
+  if (!mentionPicks.length || e.isComposing || e.metaKey || e.ctrlKey) return;
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") selectMention(mentionSelected + (e.key === "ArrowDown" ? 1 : -1));
+  else if (e.key === "Enter" || e.key === "Tab") pickMention(mentionPicks[mentionSelected].agent);
+  else if (e.key === "Escape") closeMentions();
+  else return;
+  e.preventDefault();
+  e.stopPropagation();
 });
 $("#p-comment").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); $("#p-comment-form").requestSubmit(); }
