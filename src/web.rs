@@ -212,6 +212,7 @@ fn router(home: Home, guard: Arc<Guard>, shutdown: CancellationToken, push: Arc<
         .route("/api/settings", patch(update_settings));
     let runs = Arc::new(Runs::new(home.clone(), push.clone()));
     let runs = Router::new()
+        .route("/api/agents", get(offer_agents).post(hand_to_agent))
         .route("/api/agents/runs", get(runs_now).post(ask_agent))
         .route("/api/agents/runs/{id}", delete(stop_run))
         .route("/api/agents/chat", post(open_chat))
@@ -247,12 +248,6 @@ fn router(home: Home, guard: Arc<Guard>, shutdown: CancellationToken, push: Arc<
         // The files are on this computer, whichever board the task is on.
         .route("/api/open", post(open_file).route_layer(middleware::from_fn_with_state(guard.clone(), this_computer)))
         // Agents run on the computer the user clicks on, whichever board the task is on.
-        .route(
-            "/api/agents",
-            get(offer_agents)
-                .post(hand_to_agent)
-                .route_layer(middleware::from_fn_with_state(guard.clone(), this_computer)),
-        )
         .route(
             "/api/agents/repo",
             get(repos_here).put(choose_repo).route_layer(middleware::from_fn_with_state(guard.clone(), this_computer)),
@@ -1062,14 +1057,15 @@ async fn choose_repo(State(home): Shared, Json(c): Json<Choice>) -> Reply {
 
 #[derive(Deserialize)]
 struct Handover {
-    agent: crate::agents::Agent,
-    task: String,
+    #[serde(flatten)]
+    ask: Ask,
+    /// A new chat, even if the agent has one on the task.
+    #[serde(default)]
+    new: bool,
 }
 
-async fn hand_to_agent(State(home): Shared, Json(h): Json<Handover>) -> Reply {
-    blocking(move || crate::agents::hand(&home, h.agent, &h.task))
-        .await?
-        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+async fn hand_to_agent(Extension(runs): Extension<Arc<Runs>>, Json(h): Json<Handover>) -> Reply {
+    blocking(move || runs.hand(&h.ask, h.new)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({})).into_response())
 }
 
@@ -1088,11 +1084,7 @@ async fn stop_run(Extension(runs): Extension<Arc<Runs>>, Path(id): Path<u64>) ->
 }
 
 async fn open_chat(Extension(runs): Extension<Arc<Runs>>, Json(ask): Json<Ask>) -> Reply {
-    let open = move || {
-        let (session, folder) = runs.chat(&ask)?;
-        crate::agents::resume(ask.agent, &ask.task, &session, &folder)
-    };
-    blocking(open).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    blocking(move || runs.open(&ask)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({})).into_response())
 }
 

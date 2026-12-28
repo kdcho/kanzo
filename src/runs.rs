@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rmcp::model::{ClientConfig, Implementation};
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
-use crate::agents::{self, Agent};
+use crate::agents::{self, Agent, Session};
 use crate::home::Home;
 use crate::push::{Escalation, Push};
 use crate::share::{self, Net};
@@ -97,8 +97,19 @@ pub struct Shown {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Chat {
+    /// Empty for a chat Gemini began in a terminal: it doesn't say which one it is.
     session: String,
     folder: PathBuf,
+    /// When it last started, in seconds since 1970.
+    #[serde(default)]
+    at: u64,
+}
+
+impl Chat {
+    fn new(session: String, folder: &Path) -> Self {
+        let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        Self { session, folder: folder.into(), at }
+    }
 }
 
 /// A chat the page can open in a terminal.
@@ -107,6 +118,9 @@ pub struct ChatOf {
     agent: Agent,
     task: String,
     shared: bool,
+    at: u64,
+    /// Whether it can go on, not only that the agent had the task.
+    resumes: bool,
 }
 
 #[derive(Serialize)]
@@ -165,12 +179,18 @@ impl Runs {
 
     pub fn now(&self) -> Now {
         let host = joined(&self.home);
-        let chats = self.chats().into_keys().filter_map(|id| {
+        let chats = self.chats().into_iter().filter_map(|(id, chat)| {
             let mut parts = id.split(' ');
             let (board, task, agent) = (parts.next()?, parts.next()?, parts.next()?);
             let shared = host.as_deref() == Some(board);
             let agent = Agent::ALL.into_iter().find(|a| a.id() == agent)?;
-            (shared || (host.is_none() && board == OWN)).then(|| ChatOf { agent, task: task.into(), shared })
+            (shared || (host.is_none() && board == OWN)).then(|| ChatOf {
+                agent,
+                task: task.into(),
+                shared,
+                at: chat.at,
+                resumes: !chat.session.is_empty(),
+            })
         });
         let inner = self.lock();
         let runs = inner.runs.iter().map(|r| Shown {
@@ -225,8 +245,8 @@ impl Runs {
         }
     }
 
-    /// The chat an agent has on a task, to open in a terminal: the session and its folder.
-    pub fn chat(&self, ask: &Ask) -> Result<(String, PathBuf), String> {
+    /// The board of a task that an agent isn't working on in the background right now.
+    fn idle(&self, ask: &Ask) -> Result<Option<String>, String> {
         let host = board_of(&self.home, ask.shared)?;
         if self
             .lock()
@@ -236,9 +256,40 @@ impl Runs {
         {
             return Err(format!("{} is still working on {}: stop it first", ask.agent.name(), ask.task));
         }
+        Ok(host)
+    }
+
+    /// Opens an agent on a task in a terminal, to do the work: in the chat it has on it, or in a
+    /// new one if it has none or the user wants one.
+    pub fn hand(&self, ask: &Ask, new: bool) -> Result<(), String> {
+        let folder = agents::folder_of(&self.home, &ask.task)?;
+        let id = chat_id(self.idle(ask)?.as_deref(), &ask.task, ask.agent);
+        let had = self.chats().remove(&id).filter(|c| !new && c.folder == folder && !c.session.is_empty());
+        let session = match had {
+            Some(chat) => {
+                agents::start(ask.agent, &ask.task, Session::Work(&chat.session), &folder)?;
+                chat.session
+            }
+            None => {
+                let session = uuid()?;
+                agents::start(ask.agent, &ask.task, Session::New(&session), &folder)?;
+                if ask.agent == Agent::Claude { session } else { String::new() }
+            }
+        };
+        self.keep(&id, Some(Chat::new(session, &folder)));
+        Ok(())
+    }
+
+    /// Opens the chat an agent has on a task in a terminal, where it was.
+    pub fn open(&self, ask: &Ask) -> Result<(), String> {
+        let chat = self.chat(ask)?;
+        agents::start(ask.agent, &ask.task, Session::Look(&chat.session), &chat.folder)
+    }
+
+    fn chat(&self, ask: &Ask) -> Result<Chat, String> {
+        let host = self.idle(ask)?;
         let chat = self.chats().remove(&chat_id(host.as_deref(), &ask.task, ask.agent));
-        let chat = chat.ok_or_else(|| format!("{} has no chat on {} here", ask.agent.name(), ask.task))?;
-        Ok((chat.session, chat.folder))
+        chat.ok_or_else(|| format!("{} has no chat on {} here", ask.agent.name(), ask.task))
     }
 
     fn next(&self) -> Option<Job> {
@@ -298,7 +349,11 @@ impl Runs {
     async fn run(&self, job: &Job, refining: &mut bool) -> Result<String, String> {
         let chat_id = chat_id(job.host.as_deref(), &job.ask.task, job.ask.agent);
         // A chat belongs to its folder: after "Change repo" a new one starts.
-        let had = self.chats().remove(&chat_id).filter(|c| c.folder == job.folder).map(|c| c.session);
+        let had = self
+            .chats()
+            .remove(&chat_id)
+            .filter(|c| c.folder == job.folder && !c.session.is_empty())
+            .map(|c| c.session);
         let mut known = false;
         let first = self.once(job, &chat_id, had.as_deref(), &mut known, refining).await;
         if had.is_some() && !known && first.as_ref().is_err_and(|e| no_chat(e)) {
@@ -318,7 +373,7 @@ impl Runs {
     ) -> Result<String, String> {
         let agent = job.ask.agent;
         let path = search_path().await;
-        let (cli, _) = agent.cli("");
+        let cli = agent.cli();
         let exe = crate::connect::find(cli, &path)
             .ok_or_else(|| format!("{} needs `{cli}`, which isn't installed", agent.name()))?;
         let mut said = prompt(&job.ask);
@@ -357,7 +412,7 @@ impl Runs {
             line.clear();
             if let Some(session) = news.session.filter(|_| !*known) {
                 *known = true;
-                self.keep(chat_id, Some(Chat { session, folder: job.folder.clone() }));
+                self.keep(chat_id, Some(Chat::new(session, &job.folder)));
             }
             *refining |= news.refines;
             if let Some(doing) = news.doing {
@@ -457,6 +512,15 @@ impl Drop for Tree {
 fn no_chat(error: &str) -> bool {
     let error = error.to_lowercase();
     error.contains("no conversation found") || (error.contains("conversation") && error.contains("not found"))
+}
+
+/// A random id for a chat, as Claude wants one: a version 4 UUID.
+fn uuid() -> Result<String, String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| format!("cannot make an id: {e}"))?;
+    (b[6], b[8]) = (b[6] & 0x0f | 0x40, b[8] & 0x3f | 0x80);
+    let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]))
 }
 
 /// This computer's own board, in a chat's id.
@@ -764,12 +828,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = Home::open(tmp.path().join("kanzo")).unwrap();
         let runs = Runs::new(home.clone(), Arc::new(Push::load(&home)));
-        let chat = Chat { session: "s1".into(), folder: tmp.path().into() };
+        let chat = Chat::new("s1".into(), tmp.path());
         runs.keep(&chat_id(None, "api#1", Agent::Claude), Some(chat.clone()));
         runs.keep(&chat_id(Some("pi:4242"), "api#2", Agent::Claude), Some(chat));
         let shown = |runs: &Runs| runs.now().chats.iter().map(|c| c.task.clone()).collect::<Vec<_>>();
         assert_eq!(shown(&runs), ["api#1"]);
-        assert_eq!(runs.chat(&ask("api#1", false)).unwrap().0, "s1");
+        assert_eq!(runs.chat(&ask("api#1", false)).unwrap().session, "s1");
         assert!(runs.chat(&ask("api#2", false)).unwrap_err().contains("no chat"));
         std::fs::write(home.dir.join(share::FILE), "join pi:4242\n").unwrap();
         assert_eq!(shown(&runs), ["api#2"]);
@@ -779,6 +843,14 @@ mod tests {
     fn only_a_lost_chat_starts_over() {
         assert!(no_chat("No conversation found with session ID: 1") && no_chat("conversation \"1\" not found"));
         assert!(!no_chat("You've hit your usage limit") && !no_chat("model not found"));
+    }
+
+    #[test]
+    fn a_chats_id_is_a_uuid() {
+        let id = uuid().unwrap();
+        let parts: Vec<usize> = id.split('-').map(str::len).collect();
+        assert_eq!((parts, &id[14..15]), (vec![8, 4, 4, 4, 12], "4"));
+        assert_ne!(id, uuid().unwrap());
     }
 
     #[test]

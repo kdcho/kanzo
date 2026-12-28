@@ -153,6 +153,7 @@ function el(tag, attrs = {}, ...children) {
 const ICONS = {
   newProject: '<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.4 2.6a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z"/>',
   board: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M8 7v7M12 7v4M16 7v9"/>',
+  arrow: '<path d="M5 12h14m-6-6 6 6-6 6"/>',
   terminal: '<path d="m5 17 5-5-5-5M13 18h7"/>',
   laptop: '<path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/>',
   folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
@@ -1241,11 +1242,12 @@ function card(t, showProject, row) {
       state.grip = { x: e.clientX - r.left, y: e.clientY - r.top };
       e.dataTransfer.setDragImage(stackImage(node, group.length), state.grip.x, state.grip.y + STACK_TOP);
     }
-    requestAnimationFrame(() => { if (group) gather(group, node); else node.classList.add("dragging"); });
+    requestAnimationFrame(() => { if (group) gather(group, node); else if (state.dragging) { node.classList.add("dragging"); showZones(t); } });
   });
   node.addEventListener("dragend", async () => {
     node.classList.remove("dragging");
     document.querySelectorAll(".drop-line").forEach((d) => d.remove());
+    hideZones();
     state.dragging = null;
     const { dropped, group } = state;
     state.dropped = false;
@@ -1257,6 +1259,45 @@ function card(t, showProject, row) {
   });
   return node;
 }
+
+// While a card is dragged, todo offers to start an agent on it too: the one that last worked on
+// it first, then the other, and below them only the move.
+function showZones(t) {
+  const col = document.querySelector('.column[data-status="todo"]');
+  if (!col || !agents.length || t.human || t.status === "todo") return;
+  const zone = (cls, mark, title, note, then) => {
+    const node = el("div", { class: "zone " + cls }, icon(mark), el("b", {}, title), el("span", {}, note));
+    node.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      e.dataTransfer.dropEffect = "move";
+      node.classList.add("over");
+    });
+    node.addEventListener("dragleave", (e) => { if (!node.contains(e.relatedTarget)) node.classList.remove("over"); });
+    node.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      state.dropped = true;
+      if (fresh === t.id) fresh = null;
+      const dragged = document.querySelector(`.card[data-id="${t.id}"]`);
+      if (dragged) col.querySelector(".cards").append(dragged);
+      hideZones();
+      try {
+        await api("POST", `/tasks/${t.id}/move`, { status: "todo", before: null });
+        if (state.task === t.id) refreshTask();
+        if (then) await then();
+      } catch (err) { toast(err.message); }
+      loadBoard();
+    });
+    return node;
+  };
+  col.append(el("div", { class: "zones" },
+    ...agentsFor(key(t)).map(({ agent, last, resumes }) => zone("agent" + (last ? " last" : ""), "terminal", tr("Start with {0}", AGENT_NAMES[agent]),
+      resumes ? tr("Continues its chat") : tr("In a new chat"), () => handTo(agent, key(t), "todo"))),
+    zone("", "arrow", tr("Move to todo"), tr("Starts nothing"), null)));
+}
+
+const hideZones = () => document.querySelectorAll(".zones").forEach((z) => z.remove());
 
 function wireDrop(col, list, status) {
   const line = el("div", { class: "drop-line" });
@@ -1567,7 +1608,7 @@ function paintRuns() {
     card?.querySelector(".head").after(el("div", { class: "run-chip " + r.state }, el("span", { class: "pulse" }), tr(words, AGENT_NAMES[r.agent])));
   }
   const mine = panelTask ? runs.filter((r) => onBoard(r) && r.task === key(panelTask)) : [];
-  const talks = panelTask ? chats.filter((c) => onBoard(c) && c.task === key(panelTask) && !mine.some((r) => r.agent === c.agent && r.state === "running")) : [];
+  const talks = panelTask ? chatsOn(key(panelTask)).filter((c) => c.resumes && !mine.some((r) => r.agent === c.agent && r.state === "running")) : [];
   // Rebuilt only when something changed, so a button keeps the focus; the time moves on in place.
   const shown = JSON.stringify([panelTask && key(panelTask), mine.map((r) => [r.id, r.state, r.doing]), talks]);
   if (shown !== runsShown) {
@@ -1622,15 +1663,27 @@ function handButton(t) {
                         onclick: (e) => { e.stopPropagation(); toggleHandMenu(e.currentTarget, t); } }, icon("terminal"));
 }
 
+// The chats agents have here on a task, the last one first.
+const chatsOn = (task) => chats.filter((c) => onBoard(c) && c.task === task).sort((a, b) => b.at - a.at);
+
+// The agents, the one that last worked on the task first, with whether its chat goes on.
+function agentsFor(task) {
+  const had = chatsOn(task), last = had[0]?.agent;
+  return [...agents].sort((a, b) => (b === last) - (a === last))
+    .map((agent) => ({ agent, last: agent === last, resumes: had.some((c) => c.agent === agent && c.resumes) }));
+}
+
 function toggleHandMenu(button, t) {
   if (!toggleMenu(`$hand ${button.id || t.id}`)) return;
   const { project } = t, task = key(t), folder = folders[project];
   const item = (label, onclick) => el("button", { type: "button", role: "menuitem", onclick }, label);
   const menu = el("div", { class: "menu", role: "menu", "aria-label": tr("Hand to agent"), tabindex: "-1" },
-    ...agents.map((a) => item(AGENT_NAMES[a] || a, () => {
-      closeMenu();
-      if (folder) handTo(a, task); else chooseRepo(project, () => handTo(a, task));
-    })),
+    ...agentsFor(task).flatMap(({ agent, resumes }) => {
+      const start = (fresh) => () => { closeMenu(); handTo(agent, task, t.status, fresh); };
+      return resumes && t.status !== "refinement"
+        ? [item(tr("{0}: continue its chat", AGENT_NAMES[agent]), start(false)), item(tr("{0}: new chat", AGENT_NAMES[agent]), start(true))]
+        : [item(AGENT_NAMES[agent], start(false))];
+    }),
     el("div", { class: "label", title: folder || null }, folder ? tr("In {0}", folderName(folder)) : tr("No repo chosen for {0}", project)),
     item(folder ? tr("Change repo…") : tr("Choose repo…"), () => { closeMenu(); chooseRepo(project); }));
   document.body.append(menu);
@@ -1644,16 +1697,15 @@ function toggleHandMenu(button, t) {
 $("#p-hand").addEventListener("click", (e) => { if (panelTask) toggleHandMenu(e.currentTarget, panelTask); });
 
 // A rough task is refined on the board, with no window; work on one opens a terminal.
-async function handTo(agent, task) {
-  const t = state.board?.tasks.find((t) => key(t) === task) || panelTask;
-  if (t && key(t) === task && t.status === "refinement") {
-    await startRun(agent, task, "refine");
-    return;
-  }
+async function handTo(agent, task, status, fresh = false) {
+  if (status === "refinement") return startRun(agent, task, "refine");
+  const project = task.split("#")[0], shared = state.on === "shared";
+  if (!folders[project]) return chooseRepo(project, () => handTo(agent, task, status, fresh));
   try {
-    await api("POST", "/agents", { agent, task }, "local");
+    await api("POST", "/agents", { agent, task, shared, new: fresh }, "local");
     toast(tr("{0} opens in a terminal with {1}", AGENT_NAMES[agent] || agent, task));
   } catch (e) { toast(e.message); }
+  loadRuns();
 }
 
 // Which folder on this computer a project's agents open in. `then` runs once one is chosen.

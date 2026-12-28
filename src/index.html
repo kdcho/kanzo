@@ -324,6 +324,18 @@ html:not([data-hide~="waiting"]) .card.waiting:not(:hover) { opacity: .6; }
 .tag.url { gap: 4px; color: var(--text); text-decoration: none; }
 .tag.url:hover { background: var(--active); }
 .tag.url .icon svg { width: 12px; height: 12px; }
+.column { position: relative; }
+.zones { position: absolute; z-index: 2; inset: 44px 8px 8px; display: flex; flex-direction: column; gap: 6px; min-height: 240px; background: var(--col); }
+.zone {
+  flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; padding: 8px;
+  border: 2px dashed color-mix(in srgb, var(--text) 25%, var(--menu)); border-radius: 12px; background: var(--menu); color: var(--muted); text-align: center; font-size: 12px;
+}
+.zone > * { pointer-events: none; }
+.zone b { color: var(--text); font-size: 14px; font-weight: 600; }
+.zone.last { border-color: var(--link); background: color-mix(in srgb, var(--link) 12%, var(--menu)); }
+.zone.last .icon { color: var(--link); }
+.zone.over { border-style: solid; border-color: var(--text); background: color-mix(in srgb, var(--text) 12%, var(--menu)); }
+.zone.last.over { border-color: var(--link); background: color-mix(in srgb, var(--link) 28%, var(--menu)); }
 .drop-line { height: 2px; background: var(--text); border-radius: 2px; margin: -4px 4px; }
 .empty {
   margin: auto; text-align: center; color: var(--muted); max-width: 380px; padding: 40px 20px;

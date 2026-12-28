@@ -37,12 +37,11 @@ impl Agent {
         }
     }
 
-    /// Its command, and the options that open a session on a first prompt and leave it open.
-    /// Gemini comes with Google's Antigravity CLI.
-    pub fn cli(self, key: &str) -> (&'static str, Vec<String>) {
+    /// Its command. Gemini comes with Google's Antigravity CLI.
+    pub fn cli(self) -> &'static str {
         match self {
-            Agent::Claude => ("claude", vec!["--name".into(), key.into()]),
-            Agent::Gemini => ("agy", vec!["--prompt-interactive".into()]),
+            Agent::Claude => "claude",
+            Agent::Gemini => "agy",
         }
     }
 }
@@ -73,13 +72,44 @@ fn prompt(key: &str) -> String {
     )
 }
 
-/// What the terminal runs: the task as a first prompt, or a chat the agent already had on it.
-fn session_args(agent: Agent, key: &str, chat: Option<&str>) -> Vec<String> {
-    match (chat, agent) {
-        (Some(id), Agent::Claude) => vec!["--resume".into(), id.into()],
-        (Some(id), Agent::Gemini) => vec!["--conversation".into(), id.into()],
-        (None, _) => agent.cli(key).1.into_iter().chain([prompt(key)]).collect(),
-    }
+/// The chat a terminal opens on a task, by its id.
+#[derive(Clone, Copy)]
+pub enum Session<'a> {
+    /// A new one on the task. Claude takes the id it gets; Gemini makes its own.
+    New(&'a str),
+    /// The one that refined or discussed the task, now to do the work.
+    Work(&'a str),
+    /// The same, left where it was.
+    Look(&'a str),
+}
+
+/// For a chat that so far ran in the background, where it could only read.
+fn approved(key: &str) -> String {
+    format!(
+        "The user now hands you Kanzo task {key} to do the work. This is a normal session, no longer in the \
+         background: you can change files and run commands, and the user is here to answer. Read the task again with \
+         get_task, as it may have changed, move it to doing and work on it, keeping the card up to date. If another \
+         agent already has it, ask me before you continue."
+    )
+}
+
+fn session_args(agent: Agent, key: &str, session: Session) -> Vec<String> {
+    let (resume, first) = match agent {
+        Agent::Claude => ("--resume", None),
+        Agent::Gemini => ("--conversation", Some("--prompt-interactive")),
+    };
+    let args = match (session, agent) {
+        (Session::New(id), Agent::Claude) => vec!["--name", key, "--session-id", id],
+        (Session::New(_), Agent::Gemini) => vec![],
+        (Session::Work(id) | Session::Look(id), _) => vec![resume, id],
+    };
+    let said = match session {
+        Session::New(_) => Some(prompt(key)),
+        Session::Work(_) => Some(approved(key)),
+        Session::Look(_) => None,
+    };
+    let said = said.into_iter().flat_map(|said| first.map(String::from).into_iter().chain([said]));
+    args.into_iter().map(String::from).chain(said).collect()
 }
 
 fn windows_terminal(terminal: &Path, exe: &Path, folder: &Path, key: &str, args: &[String]) -> Command {
@@ -93,7 +123,7 @@ fn windows_terminal(terminal: &Path, exe: &Path, folder: &Path, key: &str, args:
 /// login shell, so with the PATH they set there: Kanzo's service has a shorter one. It deletes itself.
 fn mac_script(agent: Agent, folder: &Path, args: &[String]) -> String {
     let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-    let (cli, _) = agent.cli("");
+    let cli = agent.cli();
     let args: Vec<String> = args.iter().map(|a| quote(a)).collect();
     format!(
         "#!/bin/sh\nrm -f -- \"$0\"\ncd -- {} || exit 1\n\
@@ -212,20 +242,15 @@ pub fn folder_of(home: &Home, key: &str) -> Result<PathBuf, String> {
     Ok(folder)
 }
 
-pub fn hand(home: &Home, agent: Agent, key: &str) -> Result<(), String> {
-    let folder = folder_of(home, key)?;
-    open(agent, &folder, key, &session_args(agent, key, None))
-}
-
-/// Opens the chat an agent had on a task, to go on with it there.
-pub fn resume(agent: Agent, key: &str, session: &str, folder: &Path) -> Result<(), String> {
+/// Opens an agent in a terminal on a task.
+pub fn start(agent: Agent, key: &str, session: Session, folder: &Path) -> Result<(), String> {
     project_of(key)?;
-    // It comes from the agent's own output, and goes on a command line.
-    if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || session.starts_with('-')
-    {
+    // It can come from the agent's own output, and goes on a command line.
+    let (Session::New(id) | Session::Work(id) | Session::Look(id)) = session;
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || id.starts_with('-') {
         return Err(format!("{} has no chat on {key} here", agent.name()));
     }
-    open(agent, folder, key, &session_args(agent, key, Some(session)))
+    open(agent, folder, key, &session_args(agent, key, session))
 }
 
 fn open(agent: Agent, folder: &Path, key: &str, args: &[String]) -> Result<(), String> {
@@ -236,7 +261,7 @@ fn open(agent: Agent, folder: &Path, key: &str, args: &[String]) -> Result<(), S
         mac_terminal(agent, folder, key, args).map_err(|e| format!("cannot open a terminal: {e}"))?
     } else {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let (cli, _) = agent.cli(key);
+        let cli = agent.cli();
         let exe = connect::find(cli, &path)
             .ok_or_else(|| format!("{} needs `{cli}`, which isn't installed", agent.name()))?;
         let terminal = connect::find("wt", &path).ok_or("Windows Terminal isn't installed")?;
@@ -269,7 +294,7 @@ mod tests {
     #[test]
     fn each_agent_opens_in_the_folder_on_the_task() {
         for (agent, option) in [(Agent::Claude, "--name"), (Agent::Gemini, "--prompt-interactive")] {
-            let args = session_args(agent, "api#12", None);
+            let args = session_args(agent, "api#12", Session::New("s1"));
             let cmd =
                 windows_terminal(Path::new("wt"), Path::new("agent.exe"), Path::new("C:/code/my api"), "api#12", &args);
             let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
@@ -282,6 +307,20 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_goes_on_with_the_work_or_as_it_was() {
+        for (agent, resume) in [(Agent::Claude, "--resume"), (Agent::Gemini, "--conversation")] {
+            assert_eq!(session_args(agent, "api#12", Session::Look("s1")), [resume, "s1"]);
+            let args = session_args(agent, "api#12", Session::Work("s1"));
+            assert_eq!(args[..2], [resume, "s1"]);
+            let said = args.last().unwrap();
+            assert!(said.contains("api#12") && !said.contains([';', '"', '\'']), "{said}");
+            for bad in ["", "-x", "a b", "a;b"] {
+                assert!(start(agent, "api#12", Session::Work(bad), Path::new(".")).is_err(), "{bad}");
+            }
+        }
+    }
+
+    #[test]
     #[cfg(unix)]
     fn the_mac_script_starts_the_agent_in_the_folder_and_deletes_itself() {
         use std::os::unix::fs::PermissionsExt;
@@ -290,7 +329,8 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         let run = |agent: Agent| {
             let file = dir.path().join("kanzo.command");
-            std::fs::write(&file, mac_script(agent, &folder, &session_args(agent, "api#12", None))).unwrap();
+            std::fs::write(&file, mac_script(agent, &folder, &session_args(agent, "api#12", Session::New("s1"))))
+                .unwrap();
             let path = format!("{}:/usr/bin:/bin", dir.path().display());
             let out = Command::new("/bin/sh").arg(&file).env("PATH", path).output().unwrap();
             assert!(!file.exists());
@@ -304,7 +344,7 @@ mod tests {
         let (ok, said) = run(Agent::Claude);
         let lines: Vec<&str> = said.lines().collect();
         assert!(ok && lines[0].ends_with("/it's my api"), "{said}");
-        assert_eq!(lines[1..], ["--name", "api#12", &prompt("api#12")]);
+        assert_eq!(lines[1..], ["--name", "api#12", "--session-id", "s1", &prompt("api#12")]);
     }
 
     #[test]
@@ -317,7 +357,7 @@ mod tests {
     fn choosing_a_repo_is_remembered_and_keeps_the_rest_of_the_config() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::open(dir.path().join("kanzo")).unwrap();
-        assert!(hand(&home, Agent::Claude, "api#1").unwrap_err().contains("choose the repo of api"));
+        assert!(folder_of(&home, "api#1").unwrap_err().contains("choose the repo of api"));
         let before = std::fs::read_to_string(home.config_path()).unwrap();
         let repo = dir.path().join("my 'api'");
         std::fs::create_dir(&repo).unwrap();

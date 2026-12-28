@@ -1,3 +1,7 @@
+## 0.4.3+refinement.5
+
+Dragging a card shows three places to drop it in `todo`: start the agent that last worked on it, start the other one, or only move it. An agent started on a task, from there or from **Hand to agent**, continues the chat it has on it, with a new chat as the other choice in the menu.
+
 ## 0.4.3+refinement.4
 
 A comment of yours with `@claude` or `@gemini` asks that agent, which answers in a comment, with no window. It can read the project's repo and update the task, nothing else, and your next mention continues the same chat. Handing over a task in refinement works this way too. The task shows what the agent is doing, with **Stop**, and opens its chat in a terminal.
