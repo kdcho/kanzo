@@ -35,7 +35,7 @@ const MANIFEST: &str = r##"{"name":"Kanzo","start_url":"./","display":"standalon
 
 /// Scripts only from this server, so even a bug in the Markdown renderer cannot run injected script.
 /// The one inline script, which sets the theme before the first paint, runs by its hash.
-const CSP: &str = "default-src 'none'; script-src 'self' 'sha256-qbmIwOLWfXjTJcvp/pTTPC8bx25itrEad7276b6Vh5A='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+const CSP: &str = "default-src 'none'; script-src 'self' 'sha256-smiA24cbEN7SezvjFra8COBXBHvTXy3nhiX+X8E/VRs='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
                    connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 pub async fn serve(home: Home, open: bool) -> Result<()> {

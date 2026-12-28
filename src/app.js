@@ -90,13 +90,14 @@ let themePreference = readThemePreference();
 
 function readThemePreference() {
   const saved = localStorageGet("kanzo.theme");
-  return saved === "light" || saved === "dark" ? saved : "system";
+  return saved === "light" || saved === "dark" || saved === "gray" ? saved : "system";
 }
 
 function applyTheme() {
+  const gray = themePreference === "gray";
   const dark = themePreference === "dark" || (themePreference === "system" && systemTheme.matches);
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
-  $('meta[name="theme-color"]').content = dark ? "#000000" : "#f9f9f9";
+  document.documentElement.dataset.theme = gray ? "gray" : dark ? "dark" : "light";
+  $('meta[name="theme-color"]').content = gray ? "#232323" : dark ? "#000000" : "#f9f9f9";
   $("#settings-theme").value = themePreference;
 }
 

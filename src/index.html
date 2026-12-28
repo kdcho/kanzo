@@ -14,8 +14,8 @@
   let theme;
   try { theme = localStorage.getItem("kanzo.theme"); } catch {}
   const dark = theme === "dark" || (theme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
-  document.querySelector('meta[name="theme-color"]').content = dark ? "#000000" : "#f9f9f9";
+  document.documentElement.dataset.theme = theme === "gray" ? "gray" : dark ? "dark" : "light";
+  document.querySelector('meta[name="theme-color"]').content = theme === "gray" ? "#232323" : dark ? "#000000" : "#f9f9f9";
 })();
 </script>
 <style>
@@ -33,6 +33,14 @@
   --text: #ececec; --muted: #a1a1a1; --faint: #6e6e6e; --border: #1f1f1f; --card-border: transparent;
   --accent: #ffffff; --accent-text: #000000; --danger: #f87171; --danger-bg: rgba(248, 113, 113, .1);
   --waits: #f5a524; --link: #7ab7ff; --code: #1c1c1c; --shadow: 0 10px 30px rgba(0,0,0,.6);
+  color-scheme: dark;
+}
+:root[data-theme="gray"] {
+  --bg: #181818; --sidebar: #232323; --col: #1f1f1f; --card: #282828; --card-hover: #2f2f2f; --panel: #1f1f1f;
+  --field: #282828; --hover: #2d2d2d; --active: #393939; --menu: #2b2b2b;
+  --text: #ececec; --muted: #acacac; --faint: #858585; --border: #303030; --card-border: transparent;
+  --accent: #ececec; --accent-text: #181818; --danger: #f87171; --danger-bg: rgba(248, 113, 113, .1);
+  --waits: #f5a524; --link: #7ab7ff; --code: #2b2b2b; --shadow: 0 10px 30px rgba(0,0,0,.45);
   color-scheme: dark;
 }
 * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--active) transparent; }
@@ -730,7 +738,7 @@ html:not(.ready) aside { visibility: hidden; }
           <select class="field" id="settings-theme" style="width:auto" aria-label="Theme">
             <option value="system">System</option>
             <option value="light">Light</option>
-            <option value="dark">Dark</option>
+            <option value="dark">Dark</option><option value="gray">Dark gray</option>
           </select>
         </label>
         <label class="setting" id="settings-notify-row">

@@ -379,7 +379,7 @@ Settings on the board:
 
 - **Task properties:** turn one off, like tags or comments, to hide it there and leave it out of what agents get. Nothing is deleted.
 - **Language:** English or Chinese, under Board.
-- **Theme:** system, light or dark, under Board.
+- **Theme:** system, light, dark or dark gray, under Board.
 - **Notifications:** turn them on under Board, and when an agent escalates a task, this computer tells you, even with no board page open, while Kanzo runs. Clicking the notification opens the task in the installed app, or in a board tab. On a computer that joined a shared board, it's that board's escalations. The board offers them the first time it opens and after each update, until you turn them on or off. They need a browser with Web Push (Chrome, Edge, Firefox, Safari 16 or later), running and online, and the board at localhost or over https. Kanzo sends the browser's push service an empty push, and the browser asks Kanzo what to show, so no task goes through it.
 - **What's new:** this version's notes, under About.
 

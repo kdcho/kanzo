@@ -1,3 +1,7 @@
+## 0.4.3+refinement.6
+
+A third theme, **Dark gray**, in Settings under Board: softer than Dark, which is black.
+
 ## 0.4.3+refinement.5
 
 Dragging a card shows three places to drop it in `todo`: start the agent that last worked on it, start the other one, or only move it. An agent started on a task, from there or from **Hand to agent**, continues the chat it has on it, with a new chat as the other choice in the menu.
