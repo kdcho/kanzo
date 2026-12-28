@@ -1041,11 +1041,14 @@ async fn offer_agents(State(home): Shared) -> Reply {
 
 #[derive(Deserialize)]
 struct AgentSettings {
+    agent: crate::agents::Agent,
     auto: bool,
 }
 
 async fn set_agents(State(home): Shared, Json(s): Json<AgentSettings>) -> Reply {
-    blocking(move || home.set_auto_mode(s.auto)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    blocking(move || home.set_auto_mode(s.agent, s.auto))
+        .await?
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     Ok(Json(json!({})).into_response())
 }
 

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::agents::Agent;
 use crate::store::{self, ImagesOf, Store};
 
 pub const DEFAULT_PORT: u16 = 4242;
@@ -36,6 +37,9 @@ mcp_http = true
 # Claude Code's auto mode for work that "Hand to agent" starts with no window: a check decides
 # what Claude may run. With false, it asks you about all but edits, tests and builds.
 # auto_mode = true
+
+# The same for Gemini in the terminal it works in. It then hardly asks, also before it deletes.
+# gemini_auto_mode = false
 
 # The editor that file:/// links in tasks open in, as a full path. Without it,
 # macOS uses your default text editor, and other systems can't open them.
@@ -74,6 +78,7 @@ pub struct Config {
     pub mcp_http: bool,
     /// See `Home::auto_mode`.
     pub auto_mode: bool,
+    pub gemini_auto_mode: bool,
     pub editor: Option<PathBuf>,
     pub hosts: Vec<String>,
     /// Each project's folder on this computer, for "Hand to agent"; see `Home::folders`.
@@ -88,6 +93,7 @@ impl Default for Config {
             _statuses: None,
             mcp_http: true,
             auto_mode: true,
+            gemini_auto_mode: false,
             editor: None,
             hosts: Vec::new(),
             folders: BTreeMap::new(),
@@ -166,18 +172,26 @@ impl Home {
         fs::rename(&new, &path).with_context(|| format!("cannot write {}", path.display()))
     }
 
-    /// Whether Claude works in its auto mode when it has no window.
-    pub fn set_auto_mode(&self, on: bool) -> Result<()> {
+    /// Whether an agent works in its auto mode: Claude with no window, Gemini in its terminal.
+    pub fn set_auto_mode(&self, agent: Agent, on: bool) -> Result<()> {
         let path = self.config_path();
         let text = fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
         let mut config: toml_edit::DocumentMut =
             text.parse().with_context(|| format!("{} is not valid", path.display()))?;
-        config["auto_mode"] = toml_edit::value(on);
+        let name = match agent {
+            Agent::Claude => "auto_mode",
+            Agent::Gemini => "gemini_auto_mode",
+        };
+        config[name] = toml_edit::value(on);
         self.write_config(&config)
     }
 
-    pub fn auto_mode(&self) -> Result<bool> {
-        Ok(self.config_now()?.auto_mode)
+    pub fn auto_mode(&self, agent: Agent) -> Result<bool> {
+        let config = self.config_now()?;
+        Ok(match agent {
+            Agent::Claude => config.auto_mode,
+            Agent::Gemini => config.gemini_auto_mode,
+        })
     }
 
     pub fn folders(&self) -> Result<BTreeMap<String, PathBuf>> {

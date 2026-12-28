@@ -99,7 +99,8 @@ fn approved(key: &str) -> String {
     )
 }
 
-fn session_args(agent: Agent, key: &str, session: Session) -> Vec<String> {
+/// `auto` is for Gemini: in a terminal, Claude starts in the mode the user chose in its own settings.
+fn session_args(agent: Agent, key: &str, session: Session, auto: bool) -> Vec<String> {
     let (resume, first) = match agent {
         Agent::Claude => ("--resume", None),
         Agent::Gemini => ("--conversation", Some("--prompt-interactive")),
@@ -115,7 +116,8 @@ fn session_args(agent: Agent, key: &str, session: Session) -> Vec<String> {
         Session::Look(_) => None,
     };
     let said = said.into_iter().flat_map(|said| first.map(String::from).into_iter().chain([said]));
-    args.into_iter().map(String::from).chain(said).collect()
+    let mode: &[&str] = if auto && agent == Agent::Gemini { &["--mode", "auto"] } else { &[] };
+    mode.iter().copied().chain(args).map(String::from).chain(said).collect()
 }
 
 fn windows_terminal(terminal: &Path, exe: &Path, folder: &Path, key: &str, args: &[String]) -> Command {
@@ -164,12 +166,19 @@ fn expand(folder: &Path) -> PathBuf {
 pub struct Offer {
     agents: &'static [Agent],
     folders: BTreeMap<String, PathBuf>,
-    auto: bool,
+    /// Whose auto mode is on.
+    auto: Vec<Agent>,
 }
 
 pub fn offer(home: &Home) -> Result<Offer, String> {
     let said = |e| format!("{e:#}");
-    Ok(Offer { agents: available(), folders: home.folders().map_err(said)?, auto: home.auto_mode().map_err(said)? })
+    let mut auto = Vec::new();
+    for agent in Agent::ALL {
+        if home.auto_mode(agent).map_err(said)? {
+            auto.push(agent);
+        }
+    }
+    Ok(Offer { agents: available(), folders: home.folders().map_err(said)?, auto })
 }
 
 /// Remembers the folder the user chose for a project. Quotes come with a path that Explorer copied.
@@ -251,14 +260,14 @@ pub fn folder_of(home: &Home, key: &str) -> Result<PathBuf, String> {
 }
 
 /// Opens an agent in a terminal on a task.
-pub fn start(agent: Agent, key: &str, session: Session, folder: &Path) -> Result<(), String> {
+pub fn start(agent: Agent, key: &str, session: Session, folder: &Path, auto: bool) -> Result<(), String> {
     project_of(key)?;
     // It can come from the agent's own output, and goes on a command line.
     let (Session::New(id) | Session::Work(id) | Session::Look(id)) = session;
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || id.starts_with('-') {
         return Err(format!("{} has no chat on {key} here", agent.name()));
     }
-    open(agent, folder, key, &session_args(agent, key, session))
+    open(agent, folder, key, &session_args(agent, key, session, auto))
 }
 
 fn open(agent: Agent, folder: &Path, key: &str, args: &[String]) -> Result<(), String> {
@@ -302,7 +311,7 @@ mod tests {
     #[test]
     fn each_agent_opens_in_the_folder_on_the_task() {
         for (agent, option) in [(Agent::Claude, "--name"), (Agent::Gemini, "--prompt-interactive")] {
-            let args = session_args(agent, "api#12", Session::New("s1"));
+            let args = session_args(agent, "api#12", Session::New("s1"), false);
             let cmd =
                 windows_terminal(Path::new("wt"), Path::new("agent.exe"), Path::new("C:/code/my api"), "api#12", &args);
             let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
@@ -317,13 +326,15 @@ mod tests {
     #[test]
     fn a_chat_goes_on_with_the_work_or_as_it_was() {
         for (agent, resume) in [(Agent::Claude, "--resume"), (Agent::Gemini, "--conversation")] {
-            assert_eq!(session_args(agent, "api#12", Session::Look("s1")), [resume, "s1"]);
-            let args = session_args(agent, "api#12", Session::Work("s1"));
+            assert_eq!(session_args(agent, "api#12", Session::Look("s1"), false), [resume, "s1"]);
+            let auto = session_args(agent, "api#12", Session::Work("s1"), true);
+            assert_eq!(auto.starts_with(&["--mode".into(), "auto".into()]), agent == Agent::Gemini, "{auto:?}");
+            let args = session_args(agent, "api#12", Session::Work("s1"), false);
             assert_eq!(args[..2], [resume, "s1"]);
             let said = args.last().unwrap();
             assert!(said.contains("api#12") && !said.contains([';', '"', '\'']), "{said}");
             for bad in ["", "-x", "a b", "a;b"] {
-                assert!(start(agent, "api#12", Session::Work(bad), Path::new(".")).is_err(), "{bad}");
+                assert!(start(agent, "api#12", Session::Work(bad), Path::new("."), false).is_err(), "{bad}");
             }
         }
     }
@@ -337,8 +348,11 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         let run = |agent: Agent| {
             let file = dir.path().join("kanzo.command");
-            std::fs::write(&file, mac_script(agent, &folder, &session_args(agent, "api#12", Session::New("s1"))))
-                .unwrap();
+            std::fs::write(
+                &file,
+                mac_script(agent, &folder, &session_args(agent, "api#12", Session::New("s1"), false)),
+            )
+            .unwrap();
             let path = format!("{}:/usr/bin:/bin", dir.path().display());
             let out = Command::new("/bin/sh").arg(&file).env("PATH", path).output().unwrap();
             assert!(!file.exists());
@@ -382,10 +396,12 @@ mod tests {
         let folders = Home::open(home.dir.clone()).unwrap().config.folders;
         assert_eq!(folders, BTreeMap::from([("api".into(), repo.clone()), ("web".into(), repo)]));
 
-        assert!(home.auto_mode().unwrap());
+        assert!(home.auto_mode(Agent::Claude).unwrap() && !home.auto_mode(Agent::Gemini).unwrap());
         for on in [false, true, false] {
-            home.set_auto_mode(on).unwrap();
-            assert_eq!(home.auto_mode().unwrap(), on);
+            home.set_auto_mode(Agent::Claude, on).unwrap();
+            home.set_auto_mode(Agent::Gemini, !on).unwrap();
+            assert_eq!(home.auto_mode(Agent::Claude).unwrap(), on);
+            assert_eq!(home.auto_mode(Agent::Gemini).unwrap(), !on);
         }
         assert_eq!(home.folders().unwrap(), folders, "the switch is no folder");
         assert!(!Home::open(home.dir.clone()).unwrap().config.auto_mode);

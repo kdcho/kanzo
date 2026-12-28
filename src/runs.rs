@@ -511,16 +511,17 @@ impl Runs {
     pub fn hand(&self, ask: &Ask, new: bool) -> Result<(), String> {
         self.learn();
         let folder = agents::folder_of(&self.home, &ask.task)?;
+        let auto = self.home.auto_mode(ask.agent).unwrap_or_default();
         let id = chat_id(self.idle(ask)?.as_deref(), &ask.task, ask.agent);
         let had = self.chats().remove(&id).filter(|c| !new && c.folder == folder && !c.session.is_empty());
         let session = match had {
             Some(chat) => {
-                agents::start(ask.agent, &ask.task, Session::Work(&chat.session), &folder)?;
+                agents::start(ask.agent, &ask.task, Session::Work(&chat.session), &folder, auto)?;
                 chat.session
             }
             None => {
                 let session = uuid()?;
-                agents::start(ask.agent, &ask.task, Session::New(&session), &folder)?;
+                agents::start(ask.agent, &ask.task, Session::New(&session), &folder, auto)?;
                 if ask.agent == Agent::Claude { session } else { String::new() }
             }
         };
@@ -531,7 +532,8 @@ impl Runs {
     /// Opens the chat an agent has on a task in a terminal, where it was.
     pub fn open(&self, ask: &Ask) -> Result<(), String> {
         let chat = self.chat(ask)?;
-        agents::start(ask.agent, &ask.task, Session::Look(&chat.session), &chat.folder)
+        let auto = self.home.auto_mode(ask.agent).unwrap_or_default();
+        agents::start(ask.agent, &ask.task, Session::Look(&chat.session), &chat.folder, auto)
     }
 
     fn chat(&self, ask: &Ask) -> Result<Chat, String> {
@@ -705,7 +707,7 @@ impl Runs {
         let exe = crate::connect::find(cli, &path)
             .ok_or_else(|| format!("{} needs `{cli}`, which isn't installed", agent.name()))?;
         // Read for each run, so the switch in Settings counts from the next one on.
-        let auto = works && self.home.auto_mode().unwrap_or_default();
+        let auto = works && self.home.auto_mode(agent).unwrap_or_default();
         let mut said = prompt(&job.ask, works, auto);
         if agent == Agent::Gemini {
             said += &gemini_reads(&job.ask.task, &job.folder).await;

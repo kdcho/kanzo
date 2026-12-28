@@ -1,3 +1,7 @@
+## 0.4.3+refinement.15
+
+**Auto mode for Gemini** in Settings starts it in its own auto mode when it opens in a terminal. It's off until you turn it on: Gemini then hardly asks, also before it deletes.
+
 ## 0.4.3+refinement.14
 
 A second notification about the same task pops up and sounds again, instead of replacing the first one in silence.
