@@ -1,3 +1,7 @@
+## 0.4.3+refinement.9
+
+Claude does the work on a task without a terminal. It edits the repo and runs its tests and builds, and asks on the task before anything else, with **Allow**, **Always allow** and **Deny**. The task lists the files it changed, and a click compares one in VS Code. A mention on a task that is out of refinement can start work too. Gemini still works in a terminal, as it can't ask.
+
 ## 0.4.3+refinement.8
 
 **Reply** on a comment quotes it, or the part selected in it, and mentions the agent that wrote it. A click on the quote goes to the comment. An agent has one name in the chat, with "in the terminal" on what it wrote there, and Kanzo now also continues a chat that Gemini began in a terminal.

@@ -478,6 +478,25 @@ html:not(.can-hand) .hand { display: none; }
 @keyframes pulse { 50% { opacity: .3; } }
 @media (prefers-reduced-motion: reduce) { .running .pulse { animation: none; } }
 .run-chip { display: flex; align-items: center; gap: 6px; margin-top: 4px; font-size: 12px; font-weight: 500; color: var(--muted); }
+.opens { display: flex; flex-wrap: wrap; gap: 4px 18px; }
+.opens:empty { display: none; }
+.asking { display: flex; flex-direction: column; gap: 10px; width: 100%; }
+.question { padding: 14px 16px; border: 1px solid color-mix(in srgb, var(--who) 55%, var(--border)); border-radius: 14px; background: color-mix(in srgb, var(--who) 9%, transparent); font-size: 14px; }
+.question b { color: color-mix(in srgb, var(--who) 70%, var(--text)); font-weight: 600; }
+.question pre { margin: 10px 0; padding: 10px 12px; max-height: 260px; overflow: auto; border-radius: 8px; background: color-mix(in srgb, var(--text) 8%, transparent); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.question .about { margin-bottom: 12px; color: var(--muted); font-size: 13px; }
+.question .answers { display: flex; flex-wrap: wrap; gap: 8px; }
+.run-chip.asks { color: #d97757; }
+.run-chip.asks .pulse { background: #d97757; }
+.changes { width: 100%; border: 1px solid var(--border); border-radius: 12px; font-size: 13px; }
+.changes summary { padding: 9px 14px; color: var(--muted); cursor: pointer; }
+.changes button { display: flex; align-items: baseline; gap: 12px; width: 100%; padding: 6px 14px; border: 0; background: none; color: var(--text); font-size: 13px; text-align: left; }
+.changes button:last-child { padding-bottom: 10px; border-radius: 0 0 12px 12px; }
+.changes button:hover { background: var(--hover); }
+.changes .path { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: ui-monospace, Consolas, monospace; }
+.changes .how { color: var(--faint); font-size: 12px; }
+.changes .how.new { color: #2f9e44; }
+.changes .how.deleted { color: var(--danger); }
 .chat-open { display: inline-flex; align-items: center; gap: 6px; padding: 2px 0; border: 0; background: none; color: var(--muted); font-size: 13px; }
 .chat-open:hover { color: var(--text); }
 .chat-open .icon svg { width: 14px; height: 14px; }

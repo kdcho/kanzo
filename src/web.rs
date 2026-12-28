@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::home::Home;
 use crate::push::Push;
-use crate::runs::{Ask, Runs};
+use crate::runs::{Answer, Ask, Runs};
 use crate::share::{self, Change, Net};
 use crate::store::{self, Error, ImagesOf, Store, TaskPatch};
 use crate::{sync, update};
@@ -215,7 +215,9 @@ fn router(home: Home, guard: Arc<Guard>, shutdown: CancellationToken, push: Arc<
         .route("/api/agents", get(offer_agents).post(hand_to_agent))
         .route("/api/agents/runs", get(runs_now).post(ask_agent))
         .route("/api/agents/runs/{id}", delete(stop_run))
+        .route("/api/agents/runs/{id}/answer", post(answer_run))
         .route("/api/agents/chat", post(open_chat))
+        .route("/api/agents/changes", post(look_at_changes))
         .route_layer(middleware::from_fn_with_state(guard.clone(), this_computer))
         .layer(Extension(runs));
     // This computer's browsers, wherever its page shows: it pushes what the board it follows escalates.
@@ -1081,6 +1083,25 @@ async fn ask_agent(Extension(runs): Extension<Arc<Runs>>, Json(ask): Json<Ask>) 
 async fn stop_run(Extension(runs): Extension<Arc<Runs>>, Path(id): Path<u64>) -> Response {
     runs.stop(id);
     Json(json!({})).into_response()
+}
+
+async fn answer_run(Extension(runs): Extension<Arc<Runs>>, Path(id): Path<u64>, Json(a): Json<Answer>) -> Reply {
+    runs.answer(id, &a).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({})).into_response())
+}
+
+#[derive(Deserialize)]
+struct Look {
+    task: String,
+    #[serde(default)]
+    shared: bool,
+    /// One the agent changed, or the whole repo.
+    file: Option<String>,
+}
+
+async fn look_at_changes(Extension(runs): Extension<Arc<Runs>>, Json(l): Json<Look>) -> Reply {
+    runs.look(l.task, l.shared, l.file).await.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({})).into_response())
 }
 
 async fn open_chat(Extension(runs): Extension<Arc<Runs>>, Json(ask): Json<Ask>) -> Reply {

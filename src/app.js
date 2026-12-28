@@ -163,6 +163,7 @@ const ICONS = {
   more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
   plus: '<path d="M5 12h14M12 5v14"/>',
   list: '<path d="M4 6h16M4 12h16M4 18h16"/>',
+  code: '<path d="m8 7-5 5 5 5"/><path d="m16 7 5 5-5 5"/>',
   reply: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 6 6v5"/>',
   trash: '<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
@@ -1295,7 +1296,7 @@ function showZones(t) {
   };
   col.append(el("div", { class: "zones" },
     ...agentsFor(key(t)).map(({ agent, last, resumes }) => zone("agent" + (last ? " last" : ""), "terminal", tr("Start with {0}", AGENT_NAMES[agent]),
-      resumes ? tr("Continues its chat") : tr("In a new chat"), () => handTo(agent, key(t), "todo"))),
+      agent === "claude" ? (resumes ? tr("Continues its chat") : tr("In a new chat")) : (resumes ? tr("Continues its chat in a terminal") : tr("In a terminal")), () => handTo(agent, key(t), "todo"))),
     zone("", "arrow", tr("Move to todo"), tr("Starts nothing"), null)));
 }
 
@@ -1680,14 +1681,19 @@ async function loadAgents() {
 loadAgents();
 
 // Agents answering on tasks from this computer, and the chats they have here. See src/runs.rs.
-let runs = [], chats = [], runsShown = "";
+let runs = [], chats = [], changes = [], runsShown = "";
 const onBoard = (r) => r.shared === (state.on === "shared");
 const mentioned = (text) => agents.filter((a) => new RegExp(`(^|[^\\w@/.\`-])@${a}(?![\\w-])`, "i").test(text));
 
 async function loadRuns() {
   if (!agents.length) return;
   const before = runs;
-  try { ({ runs, chats } = await api("GET", "/agents/runs", null, "local")); } catch { return; }
+  try { ({ runs, chats, changes = [] } = await api("GET", "/agents/runs", null, "local")); } catch { return; }
+  for (const r of runs) {
+    if (r.questions?.length && !before.find((b) => b.id === r.id)?.questions?.length && !(panelTask && onBoard(r) && key(panelTask) === r.task)) {
+      toast(tr("{0} asks you something on {1}", AGENT_NAMES[r.agent], r.task));
+    }
+  }
   for (const r of before) {
     // It answered, unless the user stopped it. The panel shows it to someone looking at the task.
     if (r.state === "running" && !r.stopped && !runs.some((n) => n.id === r.id) && !(panelTask && onBoard(r) && key(panelTask) === r.task)) {
@@ -1703,17 +1709,20 @@ function paintRuns() {
   document.querySelectorAll(".card .run-chip").forEach((c) => c.remove());
   for (const r of runs.filter(onBoard)) {
     const card = document.querySelector(`.card[data-id="${r.task.split("#")[1]}"]`);
-    const words = { queued: "{0} is next", running: "{0} is working", failed: "{0} stopped" }[r.state];
-    card?.querySelector(".head").after(el("div", { class: "run-chip " + r.state }, el("span", { class: "pulse" }), tr(words, AGENT_NAMES[r.agent])));
+    const asks = r.questions?.length > 0;
+    const words = asks ? "{0} asks you" : { queued: "{0} is next", running: "{0} is working", failed: "{0} stopped" }[r.state];
+    card?.querySelector(".head").after(el("div", { class: "run-chip " + (asks ? "asks" : r.state) }, el("span", { class: "pulse" }), tr(words, AGENT_NAMES[r.agent])));
   }
   const mine = panelTask ? runs.filter((r) => onBoard(r) && r.task === key(panelTask)) : [];
   const talks = panelTask ? chatsOn(key(panelTask)).filter((c) => c.resumes && !mine.some((r) => r.agent === c.agent && r.state === "running")) : [];
+  const changed = panelTask && changes.find((c) => onBoard(c) && c.task === key(panelTask) && c.files.length);
   // Rebuilt only when something changed, so a button keeps the focus; the time moves on in place.
-  const shown = JSON.stringify([panelTask && key(panelTask), mine.map((r) => [r.id, r.state, r.doing]), talks]);
+  const shown = JSON.stringify([panelTask && key(panelTask), mine.map((r) => [r.id, r.state, r.doing, r.questions?.map((q) => q.id)]), talks, changed]);
   if (shown !== runsShown) {
     runsShown = shown;
-    $("#p-runs").replaceChildren(...mine.map(runRow), ...talks.map((c) =>
-      el("button", { type: "button", class: "chat-open", onclick: () => openChat(c) }, icon("terminal"), tr("Open {0}'s chat in a terminal", AGENT_NAMES[c.agent]))));
+    $("#p-runs").replaceChildren(...mine.map(runRow), ...(changed ? [changesBox(changed)] : []), el("div", { class: "opens" }, ...talks.map((c) =>
+      el("button", { type: "button", class: "chat-open", onclick: () => openChat(c) }, icon("terminal"), tr("Open {0}'s chat in a terminal", AGENT_NAMES[c.agent]))),
+      talks.length || changed ? el("button", { type: "button", class: "chat-open", onclick: () => openCode(key(panelTask)) }, icon("code"), tr("Open the repo in VS Code")) : null));
   }
   for (const r of mine) {
     const time = $(`#p-runs [data-run="${r.id}"] .lasted`);
@@ -1721,7 +1730,42 @@ function paintRuns() {
   }
 }
 
+// What an agent changed on a task. A click shows the file next to how it was before.
+function changesBox({ task, files }) {
+  const kinds = { new: tr("new"), edited: tr("edited"), deleted: tr("deleted") };
+  return el("details", { class: "changes", open: files.length <= 12 ? "" : null },
+    el("summary", {}, files.length === 1 ? tr("1 file changed") : tr("{0} files changed", files.length)),
+    ...files.map((f) => el("button", { type: "button", title: tr("Compare in VS Code"), onclick: () => openCode(task, f.path) },
+      el("span", { class: "path" }, f.path), el("span", { class: "how " + f.how }, kinds[f.how]))));
+}
+
+async function openCode(task, file = null) {
+  try { await api("POST", "/agents/changes", { task, file, shared: state.on === "shared" }, "local"); } catch (e) { toast(e.message); }
+}
+
+// Something Claude may not do on its own.
+function questionBox(r, q) {
+  const title = { Bash: "wants to run", PowerShell: "wants to run", Edit: "wants to edit", Write: "wants to write", Read: "wants to read" }[q.tool];
+  const answer = (allow, always = false) => async (e) => {
+    e.currentTarget.closest(".question").querySelectorAll("button").forEach((b) => { b.disabled = true; });
+    try { await api("POST", `/agents/runs/${r.id}/answer`, { question: q.id, allow, always }, "local"); } catch (err) { toast(err.message); }
+    loadRuns();
+  };
+  const button = (label, cls, onclick, hint) => el("button", { type: "button", class: "btn " + cls, title: hint || null, onclick }, label);
+  return el("div", { class: "question", role: "group", "aria-label": tr("{0} asks you", AGENT_NAMES[r.agent]) },
+    el("div", { class: "asks" }, el("b", {}, AGENT_NAMES[r.agent]), " ", title ? tr(title) : tr("wants to use {0}", q.tool)),
+    el("pre", {}, q.what), q.about ? el("div", { class: "about" }, q.about) : null,
+    el("div", { class: "answers" }, button(tr("Allow"), "primary", answer(true)),
+      q.always ? button(tr("Always allow"), "", answer(true, true), tr("Allows this in this repo from now on: {0}", q.always)) : null,
+      button(tr("Deny"), "", answer(false))));
+}
+
 function runRow(r) {
+  if (!r.questions?.length) return runLine(r);
+  return el("div", { class: "asking by-" + writer(r.agent).id }, ...r.questions.map((q) => questionBox(r, q)), runLine(r));
+}
+
+function runLine(r) {
   const button = (label, onclick) => el("button", { type: "button", class: "btn", onclick }, label);
   const by = writer(r.agent), name = el("b", {}, by.name);
   if (r.state === "failed") {
@@ -1729,15 +1773,15 @@ function runRow(r) {
       button(tr("Try again"), () => startRun(r.agent, r.task, r.why)), button(tr("Dismiss"), () => stopRun(r)));
   }
   return el("div", { class: `run ${r.state} by-${by.id}`, "data-run": r.id }, avatar(by),
-    el("span", { class: "says" }, name, " ", r.state === "queued" ? tr("waits for its turn") : r.doing),
+    el("span", { class: "says" }, name, " ", r.state === "queued" ? tr("waits for its turn") : r.questions?.length ? tr("waits for your answer") : r.doing),
     el("span", { class: "pulse" }), r.state === "running" ? el("span", { class: "lasted" }) : null,
     button(tr("Stop"), () => stopRun(r)));
 }
 
-async function startRun(agent, task, why) {
+async function startRun(agent, task, why, fresh = false) {
   const project = task.split("#")[0];
-  if (!folders[project]) return chooseRepo(project, () => startRun(agent, task, why));
-  try { await api("POST", "/agents/runs", { agent, task, why, shared: state.on === "shared" }, "local"); }
+  if (!folders[project]) return chooseRepo(project, () => startRun(agent, task, why, fresh));
+  try { await api("POST", "/agents/runs", { agent, task, why, new: fresh, shared: state.on === "shared" }, "local"); }
   catch (e) { toast(e.message); }
   loadRuns();
 }
@@ -1783,6 +1827,7 @@ function toggleHandMenu(button, t) {
         ? [item(tr("{0}: continue its chat", AGENT_NAMES[agent]), start(false)), item(tr("{0}: new chat", AGENT_NAMES[agent]), start(true))]
         : [item(AGENT_NAMES[agent], start(false))];
     }),
+    agents.includes("claude") && t.status !== "refinement" ? item(tr("{0}: in a terminal", AGENT_NAMES.claude), () => { closeMenu(); handTo("claude", task, t.status, false, true); }) : null,
     el("div", { class: "label", title: folder || null }, folder ? tr("In {0}", folderName(folder)) : tr("No repo chosen for {0}", project)),
     item(folder ? tr("Change repo…") : tr("Choose repo…"), () => { closeMenu(); chooseRepo(project); }));
   document.body.append(menu);
@@ -1795,11 +1840,13 @@ function toggleHandMenu(button, t) {
 
 $("#p-hand").addEventListener("click", (e) => { if (panelTask) toggleHandMenu(e.currentTarget, panelTask); });
 
-// A rough task is refined on the board, with no window; work on one opens a terminal.
-async function handTo(agent, task, status, fresh = false) {
+// Agents refine on the board, with no window, and Claude works there too. Gemini can't ask the
+// user anything there, so work opens it in a terminal.
+async function handTo(agent, task, status, fresh = false, terminal = false) {
   if (status === "refinement") return startRun(agent, task, "refine");
+  if (agent === "claude" && !terminal && status !== "backlog") return startRun(agent, task, "work", fresh);
   const project = task.split("#")[0], shared = state.on === "shared";
-  if (!folders[project]) return chooseRepo(project, () => handTo(agent, task, status, fresh));
+  if (!folders[project]) return chooseRepo(project, () => handTo(agent, task, status, fresh, terminal));
   try {
     await api("POST", "/agents", { agent, task, shared, new: fresh }, "local");
     toast(tr("{0} opens in a terminal with {1}", AGENT_NAMES[agent] || agent, task));
