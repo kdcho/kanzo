@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::home::Home;
 use crate::push::Push;
+use crate::runs::{Answer, Ask, Runs};
 use crate::share::{self, Change, Net};
 use crate::store::{self, Error, ImagesOf, Store, TaskPatch};
 use crate::{sync, update};
@@ -34,7 +35,7 @@ const MANIFEST: &str = r##"{"name":"Kanzo","start_url":"./","display":"standalon
 
 /// Scripts only from this server, so even a bug in the Markdown renderer cannot run injected script.
 /// The one inline script, which sets the theme before the first paint, runs by its hash.
-const CSP: &str = "default-src 'none'; script-src 'self' 'sha256-qbmIwOLWfXjTJcvp/pTTPC8bx25itrEad7276b6Vh5A='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+const CSP: &str = "default-src 'none'; script-src 'self' 'sha256-smiA24cbEN7SezvjFra8COBXBHvTXy3nhiX+X8E/VRs='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
                    connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 pub async fn serve(home: Home, open: bool) -> Result<()> {
@@ -201,6 +202,7 @@ fn router(home: Home, guard: Arc<Guard>, shutdown: CancellationToken, push: Arc<
         .route("/api/tasks/move", post(move_tasks))
         .route("/api/tasks/{id}", get(get_task).patch(update_task).delete(delete_task))
         .route("/api/tasks/{id}/move", post(move_task))
+        .route("/api/tasks/{id}/refine", post(refine_again))
         .route("/api/tasks/{id}/comments", post(add_comment))
         .route("/api/comments/{id}", delete(delete_comment))
         .route("/api/images", post(save_image).layer(DefaultBodyLimit::max(IMAGE_LIMIT)))
@@ -208,6 +210,16 @@ fn router(home: Home, guard: Arc<Guard>, shutdown: CancellationToken, push: Arc<
         .route("/api/tasks/{id}/images", post(attach_image))
         .route("/api/sync", get(sync_status).post(sync_now).put(sync_repo))
         .route("/api/settings", patch(update_settings));
+    let runs = Arc::new(Runs::new(home.clone(), push.clone()));
+    let runs = Router::new()
+        .route("/api/agents", get(offer_agents).post(hand_to_agent))
+        .route("/api/agents/runs", get(runs_now).post(ask_agent))
+        .route("/api/agents/runs/{id}", delete(stop_run))
+        .route("/api/agents/runs/{id}/answer", post(answer_run))
+        .route("/api/agents/chat", post(open_chat))
+        .route("/api/agents/changes", post(look_at_changes))
+        .route_layer(middleware::from_fn_with_state(guard.clone(), this_computer))
+        .layer(Extension(runs));
     // This computer's browsers, wherever its page shows: it pushes what the board it follows escalates.
     let notifications = Router::new()
         .route("/api/push", get(push_key).post(push_add).delete(push_remove))
@@ -237,9 +249,15 @@ fn router(home: Home, guard: Arc<Guard>, shutdown: CancellationToken, push: Arc<
         )
         // The files are on this computer, whichever board the task is on.
         .route("/api/open", post(open_file).route_layer(middleware::from_fn_with_state(guard.clone(), this_computer)))
+        // Agents run on the computer the user clicks on, whichever board the task is on.
+        .route(
+            "/api/agents/repo",
+            get(repos_here).put(choose_repo).route_layer(middleware::from_fn_with_state(guard.clone(), this_computer)),
+        )
         .route("/remote/{*path}", any(remote))
         .merge(board)
         .merge(notifications)
+        .merge(runs)
         .merge(agents)
         .layer(Extension(guard.clone()))
         .layer(middleware::from_fn_with_state(guard, protect))
@@ -770,6 +788,7 @@ async fn create_task(State(home): Shared, Json(t): Json<NewTask>) -> Response {
 #[serde(untagged)]
 enum Settings {
     Backlog { backlog: bool },
+    Refinement { refinement: bool },
     Closed { closed: bool },
     Property { property: String, visible: bool },
     EventsKept { events_kept: i64 },
@@ -778,6 +797,7 @@ enum Settings {
 async fn update_settings(State(home): Shared, Json(r): Json<Settings>) -> Response {
     with_store(home, move |_, s| match r {
         Settings::Backlog { backlog } => s.set_column(store::BACKLOG, backlog),
+        Settings::Refinement { refinement } => s.set_column(store::REFINEMENT, refinement),
         Settings::Closed { closed } => s.set_column(store::CLOSED, closed),
         Settings::Property { property, visible } => s.set_property(&property, visible),
         Settings::EventsKept { events_kept } => s.set_events_kept(events_kept),
@@ -851,6 +871,11 @@ struct Move {
 
 async fn move_task(State(home): Shared, Path(id): Path<i64>, Json(m): Json<Move>) -> Response {
     with_store(home, move |_, s| s.move_task(id, &m.status, m.before)).await
+}
+
+/// The user sends a task in refinement back to the agents, or takes it from one that stopped.
+async fn refine_again(State(home): Shared, Path(id): Path<i64>) -> Response {
+    with_store(home, move |_, s| s.refine_again(id)).await
 }
 
 #[derive(Deserialize)]
@@ -1006,6 +1031,81 @@ struct OpenFile {
 
 async fn open_file(State(home): Shared, Json(o): Json<OpenFile>) -> Reply {
     blocking(move || home.open_file(&o.path)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({})).into_response())
+}
+
+async fn offer_agents(State(home): Shared) -> Reply {
+    let offer = blocking(move || crate::agents::offer(&home)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(offer).into_response())
+}
+
+async fn repos_here(State(home): Shared) -> Reply {
+    let repos = blocking(move || crate::agents::repos(&home)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(repos).into_response())
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    project: String,
+    folder: String,
+}
+
+async fn choose_repo(State(home): Shared, Json(c): Json<Choice>) -> Reply {
+    let folder = blocking(move || crate::agents::choose(&home, &c.project, &c.folder))
+        .await?
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "folder": folder })).into_response())
+}
+
+#[derive(Deserialize)]
+struct Handover {
+    #[serde(flatten)]
+    ask: Ask,
+    /// A new chat, even if the agent has one on the task.
+    #[serde(default)]
+    new: bool,
+}
+
+async fn hand_to_agent(Extension(runs): Extension<Arc<Runs>>, Json(h): Json<Handover>) -> Reply {
+    blocking(move || runs.hand(&h.ask, h.new)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({})).into_response())
+}
+
+async fn runs_now(Extension(runs): Extension<Arc<Runs>>) -> Reply {
+    Ok(Json(blocking(move || runs.now()).await?).into_response())
+}
+
+async fn ask_agent(Extension(runs): Extension<Arc<Runs>>, Json(ask): Json<Ask>) -> Reply {
+    runs.ask(ask).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({})).into_response())
+}
+
+async fn stop_run(Extension(runs): Extension<Arc<Runs>>, Path(id): Path<u64>) -> Response {
+    runs.stop(id);
+    Json(json!({})).into_response()
+}
+
+async fn answer_run(Extension(runs): Extension<Arc<Runs>>, Path(id): Path<u64>, Json(a): Json<Answer>) -> Reply {
+    runs.answer(id, &a).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({})).into_response())
+}
+
+#[derive(Deserialize)]
+struct Look {
+    task: String,
+    #[serde(default)]
+    shared: bool,
+    /// One the agent changed, or the whole repo.
+    file: Option<String>,
+}
+
+async fn look_at_changes(Extension(runs): Extension<Arc<Runs>>, Json(l): Json<Look>) -> Reply {
+    runs.look(l.task, l.shared, l.file).await.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({})).into_response())
+}
+
+async fn open_chat(Extension(runs): Extension<Arc<Runs>>, Json(ask): Json<Ask>) -> Reply {
+    blocking(move || runs.open(&ask)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({})).into_response())
 }
 

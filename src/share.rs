@@ -297,6 +297,12 @@ pub async fn get_json(host: &str, path: &str) -> io::Result<Value> {
     serde_json::from_str(&body).map_err(io::Error::other)
 }
 
+/// A POST with nothing to say, on the shared board, as this computer.
+pub async fn post(host: &str, path: &str) -> io::Result<()> {
+    let reply = send(host, "POST", path, &[(COMPUTER_HEADER, computer())], b"").await?;
+    if reply.status == 200 { Ok(()) } else { Err(io::Error::other(format!("{path}: {}", reply.status))) }
+}
+
 /// The tasks escalated on the shared board, as id, project and title. A host older than
 /// is:escalated reads it as a word, so its answer is checked.
 pub async fn escalated(host: &str) -> io::Result<Vec<(i64, String, String)>> {

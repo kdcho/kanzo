@@ -1,3 +1,53 @@
+## 0.4.3+refinement.12
+
+Claude reads the images attached to a task without asking. While it refined or answered, it couldn't read them at all. It is also told to edit files directly and to run short commands, so its questions are fewer and easier to read.
+
+## 0.4.3+refinement.11
+
+Claude no longer asks before it reads, edits or copies files in the repo with `sed` or `cp`. Outside the repo it still does.
+
+## 0.4.3+refinement.10
+
+Enter sends a comment, and Shift+Enter starts a new line. On a touch screen Enter stays a new line.
+
+## 0.4.3+refinement.9
+
+Claude does the work on a task without a terminal. It edits the repo and runs its tests and builds, and asks on the task before anything else, with **Allow**, **Always allow** and **Deny**. The task lists the files it changed, and a click compares one in VS Code. A mention on a task that is out of refinement can start work too. Gemini still works in a terminal, as it can't ask.
+
+## 0.4.3+refinement.8
+
+**Reply** on a comment quotes it, or the part selected in it, and mentions the agent that wrote it. A click on the quote goes to the comment. An agent has one name in the chat, with "in the terminal" on what it wrote there, and Kanzo now also continues a chat that Gemini began in a terminal.
+
+## 0.4.3+refinement.7
+
+A task's comments read as a chat: yours on the right, each agent on the left with its name and color, in larger text. Typing `@` suggests the agents, and the task's panel is wider.
+
+## 0.4.3+refinement.6
+
+A third theme, **Dark gray**, in Settings under Board: softer than Dark, which is black.
+
+## 0.4.3+refinement.5
+
+Dragging a card shows three places to drop it in `todo`: start the agent that last worked on it, start the other one, or only move it. An agent started on a task, from there or from **Hand to agent**, continues the chat it has on it, with a new chat as the other choice in the menu.
+
+## 0.4.3+refinement.4
+
+A comment of yours with `@claude` or `@gemini` asks that agent, which answers in a comment, with no window. It can read the project's repo and update the task, nothing else, and your next mention continues the same chat. Handing over a task in refinement works this way too. The task shows what the agent is doing, with **Stop**, and opens its chat in a terminal.
+
+## 0.4.3+refinement.3
+
+**Hand to agent** is on each card too, and asks which repo on this computer a project is, instead of needing it in `config.toml`.
+
+## 0.4.3+refinement.2
+
+On Windows and macOS, **Hand to agent** in a task's panel opens Claude or Gemini in a terminal on that task, in the folder `config.toml` sets for the project.
+
+## 0.4.3+refinement.1
+
+A local build of Kanzo, from the code after 0.4.3.
+
+Turn on a Refinement column in Settings: agents take rough tasks there with `refine_task`, make them clear, and leave them for you to approve.
+
 ## 0.4.3
 
 ### New features

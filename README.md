@@ -156,6 +156,41 @@ Turn on Backlog in Settings for a column agents leave alone, until you move its 
   <img alt="The board with the Backlog column on, left of Todo" src="docs/img/backlog-light.jpg">
 </picture>
 
+## Hand a task to an agent yourself
+
+On Windows and macOS, **Hand to agent**, the terminal icon on a card or the button in its panel, starts Claude Code or Gemini (Google's Antigravity CLI, `agy`) on that task, in the project's repo. Claude works with no window, and the task shows what it does. Gemini opens in a terminal, and Claude can too, from the menu. Nothing starts without the click.
+
+- **What Claude may do:** edit files in the repo and run its usual tests and builds. For anything else, like deleting, pushing or a web request, it asks on the task: **Allow**, **Always allow** in this repo, or **Deny**.
+- **What it changed:** the task lists the files. Click one to compare it with how it was before, in VS Code.
+- **Only after refinement:** on a task in refinement it only reads, and Kanzo checks that on the board.
+
+The first time, it asks which of this computer's git repos the project is, or for a folder's path; **Change repo…** in the same menu picks another. Each computer remembers its own, under `[folders]` in `config.toml`. One that joined another board opens agents itself, in its own repos.
+
+Dragging a card to `todo` offers the same: drop it on the agent that last worked on it, on the other one, or on **Move to todo**, which starts nothing. An agent that refined or discussed the task goes on in that chat; the menu also has a new one.
+
+## Talk to agents in the comments
+
+Write `@claude` or `@gemini` in a comment, and that agent reads the task and answers there, with no window to keep an eye on. Mention it again and it continues the same chat. **Hand to agent** on a task in refinement works this way too.
+
+- **Enter** sends a comment, **Shift+Enter** starts a new line.
+- **Reply** on a comment quotes it, or the part of it you selected, and mentions its agent.
+- **One chat per agent and task:** refining, the work in a terminal and later mentions continue the same one, until you pick a new chat.
+- **Only you start one:** a mention in an agent's comment does nothing. One agent runs at a time, the others wait, and one still going after 20 minutes is stopped, or 90 for Claude at work, without the time it waits for you.
+- **What it can do:** read the project's repo and update the task. Once the task is out of refinement, a mention lets Claude work on it as **Hand to agent** does; Gemini never changes files or runs commands from a comment. Gemini can also read outside the repo, except folders like `~/.ssh`.
+- **Where:** on the computer whose board page you write on, Windows or macOS, with that computer's repos and logins. Each computer has its own chats.
+- **In the task:** what the agent is doing, **Stop**, and **Open Claude's chat in a terminal**, to go on with it there.
+
+## Refine rough tasks first
+
+> [!TIP]
+> **Just ask your agent:** *"refine the next kanzo task."*
+
+Turn on Refinement in Settings for a column between backlog and `todo`, for tasks you jot down and an agent makes clear.
+
+- **The agent** takes one with `refine_task`, the top one or one you name, reads the code, rewrites the task with acceptance criteria and open questions, and hands it back. It doesn't start the work.
+- **You** see **Needs your OK** on the card, and a notification if they're on. Move it to `todo` to approve it: agents can't. Or comment, then press **Refine again** in its panel for another round.
+- **A card an agent has** says who, and no other agent takes it. If that agent stopped, **Refine again** frees it.
+
 ## Close a task without deleting it
 
 > [!TIP]
@@ -351,7 +386,7 @@ Settings on the board:
 
 - **Task properties:** turn one off, like tags or comments, to hide it there and leave it out of what agents get. Nothing is deleted.
 - **Language:** English or Chinese, under Board.
-- **Theme:** system, light or dark, under Board.
+- **Theme:** system, light, dark or dark gray, under Board.
 - **Notifications:** turn them on under Board, and when an agent escalates a task, this computer tells you, even with no board page open, while Kanzo runs. Clicking the notification opens the task in the installed app, or in a board tab. On a computer that joined a shared board, it's that board's escalations. The board offers them the first time it opens and after each update, until you turn them on or off. They need a browser with Web Push (Chrome, Edge, Firefox, Safari 16 or later), running and online, and the board at localhost or over https. Kanzo sends the browser's push service an empty push, and the browser asks Kanzo what to show, so no task goes through it.
 - **What's new:** this version's notes, under About.
 

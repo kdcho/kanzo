@@ -192,6 +192,7 @@ const ZH_CN = {
   "Board": "看板",
   "About": "关于",
   "Theme": "主题",
+  "Dark gray": "深灰",
   "The appearance of the board's interface": "看板界面的外观",
   "Notifications": "通知",
   "When an agent escalates a task, on this computer": "智能体把任务升级给你时，在这台电脑上通知",

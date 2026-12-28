@@ -90,13 +90,14 @@ let themePreference = readThemePreference();
 
 function readThemePreference() {
   const saved = localStorageGet("kanzo.theme");
-  return saved === "light" || saved === "dark" ? saved : "system";
+  return saved === "light" || saved === "dark" || saved === "gray" ? saved : "system";
 }
 
 function applyTheme() {
+  const gray = themePreference === "gray";
   const dark = themePreference === "dark" || (themePreference === "system" && systemTheme.matches);
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
-  $('meta[name="theme-color"]').content = dark ? "#000000" : "#f9f9f9";
+  document.documentElement.dataset.theme = gray ? "gray" : dark ? "dark" : "light";
+  $('meta[name="theme-color"]').content = gray ? "#232323" : dark ? "#000000" : "#f9f9f9";
   $("#settings-theme").value = themePreference;
 }
 
@@ -153,6 +154,8 @@ function el(tag, attrs = {}, ...children) {
 const ICONS = {
   newProject: '<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.4 2.6a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z"/>',
   board: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M8 7v7M12 7v4M16 7v9"/>',
+  arrow: '<path d="M5 12h14m-6-6 6 6-6 6"/>',
+  terminal: '<path d="m5 17 5-5-5-5M13 18h7"/>',
   laptop: '<path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/>',
   folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
@@ -160,6 +163,8 @@ const ICONS = {
   more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
   plus: '<path d="M5 12h14M12 5v14"/>',
   list: '<path d="M4 6h16M4 12h16M4 18h16"/>',
+  code: '<path d="m8 7-5 5 5 5"/><path d="m16 7 5 5-5 5"/>',
+  reply: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 6 6v5"/>',
   trash: '<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
   copy: '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2"/>',
@@ -415,6 +420,7 @@ async function loadBoard() {
     state.changes = board.changes;
     $("#offline").hidden = true;
     render();
+    paintRuns();
     offerNotifications();
   } catch (e) {
     if (request !== boardRequest) return;
@@ -699,7 +705,7 @@ function closeMenu() {
 
 // A click on a menu's own button is left to toggle it.
 document.addEventListener("mousedown", (e) => {
-  if (!e.target.closest(".menu, .nav .more, #settings, #network, #network-menu, .project-pick")) closeMenu();
+  if (!e.target.closest(".menu, .nav .more, #settings, #network, #network-menu, .project-pick, .hand")) closeMenu();
 });
 document.addEventListener("mousedown", (e) => {
   if (state.task && e.button === 0 && !e.target.closest("#panel, .card, .menu, .search-dialog")) closeTask();
@@ -1067,8 +1073,8 @@ function urlChip(t) {
     icon("url"), t.url.split("/")[2].replace(/^www\./, ""));
 }
 
-// Who took a task in doing, like an agent, and when it last changed: one that died leaves a
-// card that only gets older. The server clears the name when the task leaves doing.
+// Who took a task in doing or refinement, like an agent, and when it last changed: one that died
+// leaves a card that only gets older. The server clears the name when the task leaves the column.
 function takenChip(t) {
   return t.taken_by ? el("span", { class: "taken", title: tr("Taken by {0}", t.taken_by) }, t.taken_by, " · ", ago(t.updated_at)) : null;
 }
@@ -1207,9 +1213,11 @@ async function spread(group, grabbed, from, place) {
 // In the list, a row: no drag to reorder, since a sorted list has no one position to drop into.
 function card(t, showProject, row) {
   // An agent handed it to you: said in words too, not only in the border and tint.
+  const refined = t.status === "refinement";
   const escalated = t.escalated
-    ? el("span", { class: "escalated-mark", title: tr("An agent asks you to look; moving the task clears it") },
-        icon("flag"), tr("Escalated"))
+    ? el("span", { class: "escalated-mark", title: refined ? tr("An agent refined it or has questions: move it to todo, or open it to refine it again")
+                                                           : tr("An agent asks you to look; moving the task clears it") },
+        icon("flag"), refined ? tr("Needs your OK") : tr("Escalated"))
     : null;
   const node = el("div", { class: "card" + (row ? " row" : "") + (state.task === t.id ? " open" : "") + (t.waiting_on ? " waiting" : "") + (t.escalated ? " escalated" : "") + (state.selected.has(t.id) ? " selected" : ""),
                            draggable: row ? null : "true", "data-id": t.id,
@@ -1221,6 +1229,7 @@ function card(t, showProject, row) {
       t.human ? el("span", { class: "human-mark", title: tr("Human task: agents skip it") }, icon("human")) : null,
       // On a board card the words get their own line, so a narrow column keeps room for the title.
       row ? escalated : null,
+      handButton(t),
       el("span", { class: "num", title: tr("Copy {0}", key(t)), onclick: (e) => { e.stopPropagation(); copyKey(key(t)); } },
         showProject ? el("span", { class: "dot", style: `background:${projectColor(t.project)}` }) : null, `#${t.id}`)),
     row ? null : escalated,
@@ -1236,11 +1245,12 @@ function card(t, showProject, row) {
       state.grip = { x: e.clientX - r.left, y: e.clientY - r.top };
       e.dataTransfer.setDragImage(stackImage(node, group.length), state.grip.x, state.grip.y + STACK_TOP);
     }
-    requestAnimationFrame(() => { if (group) gather(group, node); else node.classList.add("dragging"); });
+    requestAnimationFrame(() => { if (group) gather(group, node); else if (state.dragging) { node.classList.add("dragging"); showZones(t); } });
   });
   node.addEventListener("dragend", async () => {
     node.classList.remove("dragging");
     document.querySelectorAll(".drop-line").forEach((d) => d.remove());
+    hideZones();
     state.dragging = null;
     const { dropped, group } = state;
     state.dropped = false;
@@ -1252,6 +1262,45 @@ function card(t, showProject, row) {
   });
   return node;
 }
+
+// While a card is dragged, todo offers to start an agent on it too: the one that last worked on
+// it first, then the other, and below them only the move.
+function showZones(t) {
+  const col = document.querySelector('.column[data-status="todo"]');
+  if (!col || !agents.length || t.human || t.status === "todo") return;
+  const zone = (cls, mark, title, note, then) => {
+    const node = el("div", { class: "zone " + cls }, icon(mark), el("b", {}, title), el("span", {}, note));
+    node.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      e.dataTransfer.dropEffect = "move";
+      node.classList.add("over");
+    });
+    node.addEventListener("dragleave", (e) => { if (!node.contains(e.relatedTarget)) node.classList.remove("over"); });
+    node.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      state.dropped = true;
+      if (fresh === t.id) fresh = null;
+      const dragged = document.querySelector(`.card[data-id="${t.id}"]`);
+      if (dragged) col.querySelector(".cards").append(dragged);
+      hideZones();
+      try {
+        await api("POST", `/tasks/${t.id}/move`, { status: "todo", before: null });
+        if (state.task === t.id) refreshTask();
+        if (then) await then();
+      } catch (err) { toast(err.message); }
+      loadBoard();
+    });
+    return node;
+  };
+  col.append(el("div", { class: "zones" },
+    ...agentsFor(key(t)).map(({ agent, last, resumes }) => zone("agent" + (last ? " last" : ""), "terminal", tr("Start with {0}", AGENT_NAMES[agent]),
+      agent === "claude" ? (resumes ? tr("Continues its chat") : tr("In a new chat")) : (resumes ? tr("Continues its chat in a terminal") : tr("In a terminal")), () => handTo(agent, key(t), "todo"))),
+    zone("", "arrow", tr("Move to todo"), tr("Starts nothing"), null)));
+}
+
+const hideZones = () => document.querySelectorAll(".zones").forEach((z) => z.remove());
 
 function wireDrop(col, list, status) {
   const line = el("div", { class: "drop-line" });
@@ -1425,6 +1474,7 @@ async function openTask(id) {
   $("#p-comment").value = drafts.get(id) || "";
   pending = [];
   renderPending();
+  renderReplying();
   fit($("#p-comment"));
   updateHash();
   await refreshTask();
@@ -1479,6 +1529,8 @@ async function refreshTask() {
   status.replaceChildren(...statuses.map((s) => el("option", { value: s }, s)));
   if (!statuses.includes(task.status)) status.append(el("option", { value: task.status }, task.status));
   status.value = task.status;
+  $("#p-hand").hidden = !canHand(task);
+  $("#p-refine-row").hidden = task.status !== "refinement" || !(task.escalated || task.taken_by);
   $("#p-human").checked = task.human;
   $("#p-priority").value = priorityLabel(task);
   $("#p-waits-links").replaceChildren(...waits_on.map(taskLink));
@@ -1494,14 +1546,111 @@ async function refreshTask() {
   $("#p-comments").replaceChildren(...comments.map((c) => {
     const body = el("div", { class: "md" });
     body.innerHTML = markdown(c.body);
+    markMentions(body);
+    linkQuote(body, c, comments);
     const attached = images.filter((i) => i.comment_id === c.id);
-    return el("div", { class: "comment" },
-      el("div", { class: "who" }, el("b", {}, c.author), " · ", timeEl(c.created_at),
+    const by = writer(c.author);
+    return el("div", { "data-comment": c.id, class: `comment by-${by.id}` + (by.id === "me" ? " mine" : "") },
+      avatar(by),
+      el("div", { class: "who" }, el("b", { title: c.author }, by.name), by.terminal ? el("span", { class: "via" }, tr("in the terminal")) : null, timeEl(c.created_at),
+        el("button", { class: "remove reply", title: tr("Reply"), "aria-label": tr("Reply"), onmousedown: (e) => e.preventDefault(),
+                       onclick: () => replyTo(c) }, icon("reply")),
         el("button", { class: "remove", title: tr("Delete comment"), "aria-label": tr("Delete comment"),
                        onclick: () => deleteComment(c) }, icon("trash"))),
-      c.body ? body : null,
+      c.body ? el("div", { class: "said" }, body) : null,
       attached.length ? el("div", { class: "thumbs" }, attached.map((i) => thumb(i.file))) : null);
   }));
+  paintRuns();
+}
+
+// Who wrote a comment. Agents sign with their MCP client's name, like claude-code, or as
+// src/runs.rs posts for them. The user's own say `me`.
+function writer(author) {
+  if (author === "me") return { id: "me", name: tr("You") };
+  if (/^claude/i.test(author)) return { id: "claude", name: "Claude", terminal: author !== "claude" };
+  if (/gemini|antigravity/i.test(author)) return { id: "gemini", name: "Gemini", terminal: author !== "gemini" };
+  return { id: "agent", name: author };
+}
+
+const avatar = (by) => el("span", { class: `avatar by-${by.id}`, "aria-hidden": "true" }, by.id === "me" ? icon("human") : by.name[0].toUpperCase());
+
+// A reply is a quote on top of the comment, so agents and boards of any version read it too.
+let replying = null;
+
+// A comment's words without its own quote or Markdown's marks, as a quote shows them.
+function wordsOnly(body) {
+  const node = el("div");
+  node.innerHTML = markdown(body);
+  if (node.firstElementChild?.matches("blockquote")) node.firstElementChild.remove();
+  node.querySelectorAll("p, li, h1, h2, h3, h4, pre, tr, br").forEach((n) => n.after(" "));
+  return node.textContent.replace(/\s+/g, " ").trim();
+}
+
+function replyTo(c) {
+  const by = writer(c.author), box = $("#p-comment");
+  // The part selected in it, if any, like one of an agent's questions.
+  const picked = getSelection(), said = document.querySelector(`[data-comment="${c.id}"] .said`);
+  const part = said && picked.rangeCount && said.contains(picked.anchorNode) && said.contains(picked.focusNode) ? picked.toString().replace(/\s+/g, " ").trim() : "";
+  const words = part || wordsOnly(c.body) || tr("an image");
+  replying = { task: state.task, name: by.name, mine: by.id === "me", words: words.length > 160 ? words.slice(0, 159).trimEnd() + "…" : words };
+  renderReplying();
+  // Its agent answers a reply, unless the user takes the mention out.
+  if (agents.includes(by.id) && !mentioned(box.value).includes(by.id)) {
+    box.value = `@${by.id} ${box.value}`;
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+  closeMentions();
+  $("#p-comment-form").scrollIntoView({ block: "nearest" });
+}
+
+function renderReplying() {
+  if (replying && replying.task !== state.task) replying = null;
+  $("#p-replying").hidden = !replying;
+  $("#p-replying").replaceChildren(...(replying ? [el("span", { class: "quoted" }, el("b", {}, tr("Reply to {0}", replying.name)), " ", replying.words),
+    el("button", { type: "button", class: "ghost", title: tr("Cancel the reply"), "aria-label": tr("Cancel the reply"),
+                   onclick: () => { replying = null; renderReplying(); $("#p-comment").focus(); } }, icon("close"))] : []));
+}
+
+// Markdown's marks are escaped by leaving them out: the quote is plain words already.
+// The user is `me` in it, as on their comments: to an agent that reads it, "You" would be itself.
+const quoteOf = (r) => `> **${r.mine ? "me" : r.name}:** ${r.words.replace(/[`*[\]<>|]/g, "")}\n\n`;
+
+// A click on a reply's quote goes to the comment it is from: the last one before it with those words.
+function linkQuote(body, c, comments) {
+  const quote = body.firstElementChild;
+  const name = quote?.matches("blockquote") && quote.querySelector("strong, b");
+  if (!name) return;
+  if (name.textContent === "me:") name.textContent = tr("You") + ":";
+  // Compared without the marks a quote loses, or its rendering takes for emphasis.
+  const plain = (s) => s.replace(/[`*_[\]<>|]/g, "");
+  const words = plain(quote.textContent.replace(/^[^:]*:\s*/, "").replace(/…$/, "")).trim();
+  const from = comments.filter((o) => o.id < c.id && words && plain(wordsOnly(o.body)).includes(words)).pop();
+  if (!from) return;
+  quote.classList.add("linked");
+  quote.title = tr("Go to this comment");
+  quote.addEventListener("click", () => {
+    const node = document.querySelector(`[data-comment="${from.id}"]`);
+    node?.scrollIntoView({ block: "center", behavior: calm() ? "auto" : "smooth" });
+    node?.classList.remove("flash");
+    requestAnimationFrame(() => node?.classList.add("flash"));
+  });
+}
+
+// Colors @claude and @gemini in a rendered comment, except in code and links.
+function markMentions(body) {
+  const texts = [], walk = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+  while (walk.nextNode()) if (!walk.currentNode.parentElement.closest("code, pre, a")) texts.push(walk.currentNode);
+  for (const text of texts) {
+    const parts = text.data.split(/((?:^|[^\w@/.-])@(?:claude|gemini)(?![\w-]))/i);
+    if (parts.length < 2) continue;
+    text.replaceWith(...parts.flatMap((p, i) => {
+      if (i % 2 === 0) return [p];
+      const at = p.indexOf("@");
+      return [p.slice(0, at), el("span", { class: "mention by-" + p.slice(at + 1).toLowerCase() }, p.slice(at))];
+    }));
+  }
 }
 
 async function deleteComment(c) {
@@ -1512,6 +1661,259 @@ async function deleteComment(c) {
     loadBoard();
   } catch (err) { toast(err.message); }
 }
+
+// The agents this computer can open a terminal with, and each project's folder here. None for a
+// guest, whose click would open one on the board's computer, or on a system Kanzo can't do it on.
+let agents = [], folders = {};
+const AGENT_NAMES = { claude: "Claude", gemini: "Gemini" };
+const folderName = (path) => path.split(/[\\/]/).filter(Boolean).pop() || path;
+
+async function loadAgents() {
+  try {
+    const offer = await api("GET", "/agents", null, "local");
+    agents = offer.agents || [];
+    folders = offer.folders || {};
+  } catch { agents = []; }
+  document.documentElement.classList.toggle("can-hand", agents.length > 0);
+  if (agents.length) $("#p-comment").placeholder = tr("Add a comment, or ask @claude or @gemini");
+  loadRuns();
+}
+loadAgents();
+
+// Agents answering on tasks from this computer, and the chats they have here. See src/runs.rs.
+let runs = [], chats = [], changes = [], runsShown = "";
+const onBoard = (r) => r.shared === (state.on === "shared");
+const mentioned = (text) => agents.filter((a) => new RegExp(`(^|[^\\w@/.\`-])@${a}(?![\\w-])`, "i").test(text));
+
+async function loadRuns() {
+  if (!agents.length) return;
+  const before = runs;
+  try { ({ runs, chats, changes = [] } = await api("GET", "/agents/runs", null, "local")); } catch { return; }
+  for (const r of runs) {
+    if (r.questions?.length && !before.find((b) => b.id === r.id)?.questions?.length && !(panelTask && onBoard(r) && key(panelTask) === r.task)) {
+      toast(tr("{0} asks you something on {1}", AGENT_NAMES[r.agent], r.task));
+    }
+  }
+  for (const r of before) {
+    // It answered, unless the user stopped it. The panel shows it to someone looking at the task.
+    if (r.state === "running" && !r.stopped && !runs.some((n) => n.id === r.id) && !(panelTask && onBoard(r) && key(panelTask) === r.task)) {
+      toast(tr("{0} answered on {1}", AGENT_NAMES[r.agent], r.task));
+    }
+  }
+  paintRuns();
+}
+
+const lasted = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+
+function paintRuns() {
+  document.querySelectorAll(".card .run-chip").forEach((c) => c.remove());
+  for (const r of runs.filter(onBoard)) {
+    const card = document.querySelector(`.card[data-id="${r.task.split("#")[1]}"]`);
+    const asks = r.questions?.length > 0;
+    const words = asks ? "{0} asks you" : { queued: "{0} is next", running: "{0} is working", failed: "{0} stopped" }[r.state];
+    card?.querySelector(".head").after(el("div", { class: "run-chip " + (asks ? "asks" : r.state) }, el("span", { class: "pulse" }), tr(words, AGENT_NAMES[r.agent])));
+  }
+  const mine = panelTask ? runs.filter((r) => onBoard(r) && r.task === key(panelTask)) : [];
+  const talks = panelTask ? chatsOn(key(panelTask)).filter((c) => c.resumes && !mine.some((r) => r.agent === c.agent && r.state === "running")) : [];
+  const changed = panelTask && changes.find((c) => onBoard(c) && c.task === key(panelTask) && c.files.length);
+  // Rebuilt only when something changed, so a button keeps the focus; the time moves on in place.
+  const shown = JSON.stringify([panelTask && key(panelTask), mine.map((r) => [r.id, r.state, r.doing, r.questions?.map((q) => q.id)]), talks, changed]);
+  if (shown !== runsShown) {
+    runsShown = shown;
+    $("#p-runs").replaceChildren(...mine.map(runRow), ...(changed ? [changesBox(changed)] : []), el("div", { class: "opens" }, ...talks.map((c) =>
+      el("button", { type: "button", class: "chat-open", onclick: () => openChat(c) }, icon("terminal"), tr("Open {0}'s chat in a terminal", AGENT_NAMES[c.agent]))),
+      talks.length || changed ? el("button", { type: "button", class: "chat-open", onclick: () => openCode(key(panelTask)) }, icon("code"), tr("Open the repo in VS Code")) : null));
+  }
+  for (const r of mine) {
+    const time = $(`#p-runs [data-run="${r.id}"] .lasted`);
+    if (time) time.textContent = lasted(r.seconds);
+  }
+}
+
+// What an agent changed on a task. A click shows the file next to how it was before.
+function changesBox({ task, files }) {
+  const kinds = { new: tr("new"), edited: tr("edited"), deleted: tr("deleted") };
+  return el("details", { class: "changes", open: files.length <= 12 ? "" : null },
+    el("summary", {}, files.length === 1 ? tr("1 file changed") : tr("{0} files changed", files.length)),
+    ...files.map((f) => el("button", { type: "button", title: tr("Compare in VS Code"), onclick: () => openCode(task, f.path) },
+      el("span", { class: "path" }, f.path), el("span", { class: "how " + f.how }, kinds[f.how]))));
+}
+
+async function openCode(task, file = null) {
+  try { await api("POST", "/agents/changes", { task, file, shared: state.on === "shared" }, "local"); } catch (e) { toast(e.message); }
+}
+
+// Something Claude may not do on its own.
+function questionBox(r, q) {
+  const title = { Bash: "wants to run", PowerShell: "wants to run", Edit: "wants to edit", Write: "wants to write", Read: "wants to read" }[q.tool];
+  const answer = (allow, always = false) => async (e) => {
+    e.currentTarget.closest(".question").querySelectorAll("button").forEach((b) => { b.disabled = true; });
+    try { await api("POST", `/agents/runs/${r.id}/answer`, { question: q.id, allow, always }, "local"); } catch (err) { toast(err.message); }
+    loadRuns();
+  };
+  const button = (label, cls, onclick, hint) => el("button", { type: "button", class: "btn " + cls, title: hint || null, onclick }, label);
+  return el("div", { class: "question", role: "group", "aria-label": tr("{0} asks you", AGENT_NAMES[r.agent]) },
+    el("div", { class: "asks" }, el("b", {}, AGENT_NAMES[r.agent]), " ", title ? tr(title) : tr("wants to use {0}", q.tool)),
+    el("pre", {}, q.what), q.about ? el("div", { class: "about" }, q.about) : null,
+    el("div", { class: "answers" }, button(tr("Allow"), "primary", answer(true)),
+      q.always ? button(tr("Always allow"), "", answer(true, true), tr("Allows this in this repo from now on: {0}", q.always)) : null,
+      button(tr("Deny"), "", answer(false))));
+}
+
+function runRow(r) {
+  if (!r.questions?.length) return runLine(r);
+  return el("div", { class: "asking by-" + writer(r.agent).id }, ...r.questions.map((q) => questionBox(r, q)), runLine(r));
+}
+
+function runLine(r) {
+  const button = (label, onclick) => el("button", { type: "button", class: "btn", onclick }, label);
+  const by = writer(r.agent), name = el("b", {}, by.name);
+  if (r.state === "failed") {
+    return el("div", { class: "run failed by-" + by.id, "data-run": r.id }, avatar(by), el("span", { class: "says" }, name, " ", r.error),
+      button(tr("Try again"), () => startRun(r.agent, r.task, r.why)), button(tr("Dismiss"), () => stopRun(r)));
+  }
+  return el("div", { class: `run ${r.state} by-${by.id}`, "data-run": r.id }, avatar(by),
+    el("span", { class: "says" }, name, " ", r.state === "queued" ? tr("waits for its turn") : r.questions?.length ? tr("waits for your answer") : r.doing),
+    el("span", { class: "pulse" }), r.state === "running" ? el("span", { class: "lasted" }) : null,
+    button(tr("Stop"), () => stopRun(r)));
+}
+
+async function startRun(agent, task, why, fresh = false) {
+  const project = task.split("#")[0];
+  if (!folders[project]) return chooseRepo(project, () => startRun(agent, task, why, fresh));
+  try { await api("POST", "/agents/runs", { agent, task, why, new: fresh, shared: state.on === "shared" }, "local"); }
+  catch (e) { toast(e.message); }
+  loadRuns();
+}
+
+async function stopRun(r) {
+  r.stopped = true;
+  try { await api("DELETE", `/agents/runs/${r.id}`, null, "local"); } catch (e) { toast(e.message); }
+  // A stopped agent takes a moment to end.
+  setTimeout(loadRuns, 300);
+}
+
+async function openChat({ agent, task, shared }) {
+  try { await api("POST", "/agents/chat", { agent, task, shared }, "local"); } catch (e) { toast(e.message); }
+}
+
+const canHand = (t) => !t.human && !["done", "closed"].includes(t.status);
+
+// On every card, but shown only once loadAgents finds agents.
+function handButton(t) {
+  if (!canHand(t)) return null;
+  return el("button", { type: "button", class: "hand", title: tr("Hand to agent"), "aria-label": tr("Hand to agent"), "aria-haspopup": "menu",
+                        onclick: (e) => { e.stopPropagation(); toggleHandMenu(e.currentTarget, t); } }, icon("terminal"));
+}
+
+// The chats agents have here on a task, the last one first.
+const chatsOn = (task) => chats.filter((c) => onBoard(c) && c.task === task).sort((a, b) => b.at - a.at);
+
+// The agents, the one that last worked on the task first, with whether its chat goes on.
+function agentsFor(task) {
+  const had = chatsOn(task), last = had[0]?.agent;
+  return [...agents].sort((a, b) => (b === last) - (a === last))
+    .map((agent) => ({ agent, last: agent === last, resumes: had.some((c) => c.agent === agent && c.resumes) }));
+}
+
+function toggleHandMenu(button, t) {
+  if (!toggleMenu(`$hand ${button.id || t.id}`)) return;
+  const { project } = t, task = key(t), folder = folders[project];
+  const item = (label, onclick) => el("button", { type: "button", role: "menuitem", onclick }, label);
+  const menu = el("div", { class: "menu", role: "menu", "aria-label": tr("Hand to agent"), tabindex: "-1" },
+    ...agentsFor(task).flatMap(({ agent, resumes }) => {
+      const start = (fresh) => () => { closeMenu(); handTo(agent, task, t.status, fresh); };
+      return resumes && t.status !== "refinement"
+        ? [item(tr("{0}: continue its chat", AGENT_NAMES[agent]), start(false)), item(tr("{0}: new chat", AGENT_NAMES[agent]), start(true))]
+        : [item(AGENT_NAMES[agent], start(false))];
+    }),
+    agents.includes("claude") && t.status !== "refinement" ? item(tr("{0}: in a terminal", AGENT_NAMES.claude), () => { closeMenu(); handTo("claude", task, t.status, false, true); }) : null,
+    el("div", { class: "label", title: folder || null }, folder ? tr("In {0}", folderName(folder)) : tr("No repo chosen for {0}", project)),
+    item(folder ? tr("Change repo…") : tr("Choose repo…"), () => { closeMenu(); chooseRepo(project); }));
+  document.body.append(menu);
+  const r = button.getBoundingClientRect();
+  const below = r.bottom + 4 + menu.offsetHeight <= innerHeight;
+  menu.style.top = `${below ? r.bottom + 4 : Math.max(8, r.top - 4 - menu.offsetHeight)}px`;
+  menu.style.left = `${Math.max(8, Math.min(r.left, innerWidth - menu.offsetWidth - 8))}px`;
+  menu.querySelector("button")?.focus();
+}
+
+$("#p-hand").addEventListener("click", (e) => { if (panelTask) toggleHandMenu(e.currentTarget, panelTask); });
+
+// Agents refine on the board, with no window, and Claude works there too. Gemini can't ask the
+// user anything there, so work opens it in a terminal.
+async function handTo(agent, task, status, fresh = false, terminal = false) {
+  if (status === "refinement") return startRun(agent, task, "refine");
+  if (agent === "claude" && !terminal && status !== "backlog") return startRun(agent, task, "work", fresh);
+  const project = task.split("#")[0], shared = state.on === "shared";
+  if (!folders[project]) return chooseRepo(project, () => handTo(agent, task, status, fresh, terminal));
+  try {
+    await api("POST", "/agents", { agent, task, shared, new: fresh }, "local");
+    toast(tr("{0} opens in a terminal with {1}", AGENT_NAMES[agent] || agent, task));
+  } catch (e) { toast(e.message); }
+  loadRuns();
+}
+
+// Which folder on this computer a project's agents open in. `then` runs once one is chosen.
+let repoChoice = null;
+
+async function chooseRepo(project, then) {
+  const choice = repoChoice = { project, then, repos: null };
+  $("#repo-title").textContent = tr("Repo for {0} on this computer", project);
+  $("#repo-filter").placeholder = tr("Filter, or paste a folder's full path");
+  $("#repo-filter").value = "";
+  renderRepos();
+  $("#repo-dialog").hidden = false;
+  $("#repo-filter").focus();
+  let repos = [];
+  try { repos = await api("GET", "/agents/repo", null, "local"); } catch (e) { toast(e.message); }
+  if (repoChoice !== choice) return;
+  // The likely ones first: named like the project.
+  const like = (p) => folderName(p).toLowerCase().includes(project.toLowerCase()) ? 0 : 1;
+  choice.repos = repos.sort((a, b) => like(a) - like(b));
+  renderRepos();
+}
+
+const isPath = (s) => /^["']?(~|\/|[a-z]:[\\/]|\\\\)/i.test(s);
+
+function shownRepos() {
+  const typed = $("#repo-filter").value.trim();
+  if (isPath(typed)) return [typed];
+  return (repoChoice?.repos || []).filter((p) => p.toLowerCase().includes(typed.toLowerCase()));
+}
+
+function renderRepos() {
+  if (!repoChoice) return;
+  const shown = shownRepos(), current = folders[repoChoice.project];
+  $("#repo-list").replaceChildren(...shown.map((p) => el("button", { type: "button", class: "result", onclick: () => pickRepo(p) },
+    el("span", { class: "body" }, el("span", { class: "title" }, folderName(p)), el("span", { class: "desc" }, p)),
+    p === current ? el("span", { class: "meta" }, icon("check")) : null)));
+  if (!shown.length) {
+    $("#repo-list").append(el("div", { class: "note" }, repoChoice.repos ? tr("No git repo found. Paste its folder's full path above.") : tr("Looking for git repos…")));
+  }
+}
+
+async function pickRepo(folder) {
+  const { project, then } = repoChoice;
+  try {
+    const chosen = await api("PUT", "/agents/repo", { project, folder }, "local");
+    folders[project] = chosen.folder;
+  } catch (e) { toast(e.message); return; }
+  closeRepos();
+  if (then) then();
+  else toast(tr("Agents for {0} open in {1}", project, folderName(folders[project])));
+}
+
+function closeRepos() {
+  repoChoice = null;
+  $("#repo-dialog").hidden = true;
+}
+
+$("#repo-filter").addEventListener("input", renderRepos);
+$("#repo-filter").addEventListener("keydown", (e) => {
+  const [first] = shownRepos();
+  if (e.key === "Enter" && !e.isComposing && first) { e.preventDefault(); pickRepo(first); }
+});
 
 // Changed in place, so a button that has the focus keeps it.
 function renderProjectPick(task) {
@@ -1680,6 +2082,14 @@ $("#p-desc-view").addEventListener("mousedown", (e) => { if (e.target.closest("a
 $("#p-desc-view").addEventListener("focus", editDesc);
 
 $("#p-status").addEventListener("change", (e) => patchTask({ status: e.target.value }));
+$("#p-refine").addEventListener("click", async () => {
+  if (!panelTask) return;
+  try {
+    await api("POST", `/tasks/${panelTask.id}/refine`);
+    await refreshTask();
+    loadBoard();
+  } catch (e) { toast(e.message); refreshTask(); }
+});
 $("#p-priority").addEventListener("change", (e) => patchTask({ priority: e.target.value }));
 $("#p-human").addEventListener("change", (e) => patchTask({ human: e.target.checked }));
 
@@ -1836,29 +2246,104 @@ $("#p-waits").addEventListener("blur", (e) => {
   if (panelTask && e.target.value !== panelWaits) patchTask({ waits_on: e.target.value });
 });
 
+let sending = false;
+
 $("#p-comment-form").addEventListener("submit", async (e) => {
   e.preventDefault();
+  // A second Enter while the first is on its way must not post it twice.
+  if (sending) return;
   const body = $("#p-comment").value.trim();
   if ((!body && !pending.length) || !panelTask) return;
+  sending = true;
   try {
-    await api("POST", `/tasks/${panelTask.id}/comments`, { body, images: pending });
+    const task = key(panelTask);
+    await api("POST", `/tasks/${panelTask.id}/comments`, { body: replying ? quoteOf(replying) + body : body, images: pending });
+    replying = null;
+    renderReplying();
+    // Only here: a mention in an agent's comment starts nothing.
+    for (const a of mentioned(body)) startRun(a, task, "mention");
     if (fresh === panelTask.id) fresh = null;
     drafts.delete(panelTask.id);
     $("#p-comment").value = "";
     pending = [];
     renderPending();
     fit($("#p-comment"));
+    closeMentions();
     await refreshTask();
+    // The new message pushed the box down: keep both in view.
+    $("#p-comment-form").scrollIntoView({ block: "nearest" });
     loadBoard();
   } catch (err) { toast(err.message); }
+  finally { sending = false; }
 });
 $("#p-comment").addEventListener("input", (e) => {
   if (e.target.value) drafts.set(state.task, e.target.value); else drafts.delete(state.task);
   $("#p-send").disabled = !e.target.value.trim() && !pending.length;
   fit(e.target);
+  suggestAgents();
+});
+
+// Typing @ in a comment offers the agents this computer can ask.
+let mentionPicks = [], mentionSelected = 0;
+
+// The @word the cursor is at the end of, or null.
+function mentionAt(box) {
+  const typed = box.value.slice(0, box.selectionStart).match(/(?:^|[^\w@/.`-])@([a-z]*)$/i);
+  return box.selectionStart === box.selectionEnd && typed ? typed[1].toLowerCase() : null;
+}
+
+function suggestAgents() {
+  const word = mentionAt($("#p-comment"));
+  mentionPicks = word === null || !panelTask ? [] : agentsFor(key(panelTask)).filter(({ agent }) => agent.startsWith(word));
+  mentionSelected = 0;
+  $("#p-mentions").hidden = !mentionPicks.length;
+  $("#p-mentions").replaceChildren(...mentionPicks.map(({ agent, resumes }, i) => {
+    const by = writer(agent);
+    return el("button", { type: "button", tabindex: "-1", role: "option", class: "result" + (i ? "" : " selected"), "aria-selected": String(!i),
+                          // The click must not take the focus from the comment.
+                          onmousedown: (e) => e.preventDefault(), onmousemove: () => selectMention(i), onclick: () => pickMention(agent) },
+      avatar(by), el("span", { class: "title" }, "@" + agent), el("span", { class: "hint" }, resumes ? tr("Continues its chat") : tr("Answers here")));
+  }));
+}
+
+function selectMention(i) {
+  mentionSelected = (i + mentionPicks.length) % mentionPicks.length;
+  $("#p-mentions").querySelectorAll(".result").forEach((r, j) => {
+    r.classList.toggle("selected", j === mentionSelected);
+    r.setAttribute("aria-selected", String(j === mentionSelected));
+  });
+}
+
+function pickMention(agent) {
+  const box = $("#p-comment"), end = box.selectionStart;
+  const space = /^\s/.test(box.value.slice(end)) ? "" : " ";
+  box.setRangeText(`@${agent}${space}`, end - mentionAt(box).length - 1, end, "end");
+  box.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+function closeMentions() {
+  mentionPicks = [];
+  $("#p-mentions").hidden = true;
+}
+
+$("#p-comment").addEventListener("blur", closeMentions);
+$("#p-comment").addEventListener("click", suggestAgents);
+$("#p-comment").addEventListener("keydown", (e) => {
+  if (!mentionPicks.length || e.isComposing || e.metaKey || e.ctrlKey) return;
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") selectMention(mentionSelected + (e.key === "ArrowDown" ? 1 : -1));
+  else if (e.key === "Enter" || e.key === "Tab") pickMention(mentionPicks[mentionSelected].agent);
+  else if (e.key === "Escape") closeMentions();
+  else return;
+  e.preventDefault();
+  e.stopPropagation();
 });
 $("#p-comment").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); $("#p-comment-form").requestSubmit(); }
+  // An Enter that picked a mention or ends a composed character doesn't send. An on-screen
+  // keyboard has no Shift+Enter, so there it stays a new line.
+  if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.defaultPrevented) return;
+  if (!e.metaKey && !e.ctrlKey && matchMedia("(pointer: coarse)").matches) return;
+  e.preventDefault();
+  if (!e.repeat) $("#p-comment-form").requestSubmit();
 });
 
 $("#p-delete").addEventListener("click", async () => {
@@ -2003,6 +2488,7 @@ async function poll() {
     if (state.task) refreshTask();
   }
   if (state.joined && other && other.changes !== state.other?.changes) loadOther();
+  await loadRuns();
   schedulePoll();
 }
 
@@ -2335,6 +2821,7 @@ $("#settings").addEventListener("click", toggleSettingsMenu);
 function openSettings(section = "board") {
   closeMenu();
   $("#settings-backlog").checked = state.board?.statuses.includes("backlog") ?? false;
+  $("#settings-refinement").checked = state.board?.statuses.includes("refinement") ?? false;
   $("#settings-closed").checked = state.board?.statuses.includes("closed") ?? false;
   // A board on an older version sends no events_kept.
   $("#settings-events-kept").value = state.board?.events_kept ?? 1000;
@@ -2376,7 +2863,7 @@ $("#settings-nav").addEventListener("click", (e) => {
   if (b) showSection(b.dataset.section);
 });
 $("#settings-close").addEventListener("click", closeSettings);
-for (const [dialog, close] of [[$("#project-dialog"), hideNewProject], [$("#search-dialog"), closeSearch],
+for (const [dialog, close] of [[$("#project-dialog"), hideNewProject], [$("#search-dialog"), closeSearch], [$("#repo-dialog"), closeRepos],
                                [$("#settings-dialog"), closeSettings], [$("#ask-dialog"), () => answerAsk?.(false)]]) {
   dialog.addEventListener("mousedown", (e) => { if (e.target === dialog) close(); });
   dialog.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } });
@@ -2388,6 +2875,7 @@ async function saveSetting(box, fields) {
   } catch (err) { box.checked = !box.checked; toast(err.message); }
 }
 $("#settings-backlog").addEventListener("change", (e) => saveSetting(e.target, { backlog: e.target.checked }));
+$("#settings-refinement").addEventListener("change", (e) => saveSetting(e.target, { refinement: e.target.checked }));
 $("#settings-closed").addEventListener("change", (e) => saveSetting(e.target, { closed: e.target.checked }));
 $("#settings-events-kept").addEventListener("change", async (e) => {
   try {

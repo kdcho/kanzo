@@ -357,6 +357,21 @@ pub const DONE: &str = STATUSES[3];
 
 pub const BACKLOG: &str = "backlog";
 
+/// Rough tasks an agent clarifies before the user lets them into todo. A column between backlog
+/// and todo, once Settings turns it on. An agent takes one with `refine_next`, and it stays in
+/// the column: escalated once it's ready for the user, who moves it on.
+pub const REFINEMENT: &str = "refinement";
+
+/// `tasks_taken_by_ends`, letting a task in refinement be taken too. A move between columns still
+/// clears the name, unless the same write sets a new one. Written when the column is turned on
+/// rather than as a migration, so the schema's version stays that of the original Kanzo.
+const TAKEN_IN_REFINEMENT: &str = "DROP TRIGGER IF EXISTS tasks_taken_by_ends;
+     CREATE TRIGGER tasks_taken_by_ends AFTER UPDATE OF status ON tasks
+     WHEN new.taken_by IS NOT NULL AND (new.status NOT IN ('doing', 'refinement')
+         OR (new.status <> old.status AND new.taken_by IS old.taken_by)) BEGIN
+         UPDATE tasks SET taken_by = NULL WHERE id = new.id;
+     END;";
+
 /// Put aside without being done. A column after done, once Settings turns it on.
 pub const CLOSED: &str = "closed";
 
@@ -390,13 +405,14 @@ impl Store {
         // when a board loses power.
         conn.pragma_update_and_check(None, "journal_mode", "TRUNCATE", |_| Ok(()))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        // Before the first migration there is no meta table, and so neither column.
+        // Before the first migration there is no meta table, and so none of these columns.
         let on = |column| {
             conn.query_row("SELECT value FROM meta WHERE key = ?1", [column], |r| r.get::<_, String>(0))
                 .is_ok_and(|v| v == "1")
                 .then_some(column)
         };
-        let statuses = on(BACKLOG).into_iter().chain(STATUSES).chain(on(CLOSED)).map(String::from).collect();
+        let before = on(BACKLOG).into_iter().chain(on(REFINEMENT));
+        let statuses = before.chain(STATUSES).chain(on(CLOSED)).map(String::from).collect();
         Ok(Self { conn, statuses, _lock: lock })
     }
 
@@ -404,7 +420,7 @@ impl Store {
         &self.statuses
     }
 
-    /// Turns `BACKLOG` or `CLOSED` on or off.
+    /// Turns `BACKLOG`, `REFINEMENT` or `CLOSED` on or off.
     pub fn set_column(&self, column: &str, on: bool) -> Result<()> {
         self.write(|c| {
             let left: i64 = c.query_row("SELECT count(*) FROM tasks WHERE status = ?1", [column], |r| r.get(0))?;
@@ -415,6 +431,9 @@ impl Store {
                 "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 [column, if on { "1" } else { "0" }],
             )?;
+            if on && column == REFINEMENT {
+                c.execute_batch(TAKEN_IN_REFINEMENT)?;
+            }
             // Other open boards redraw their columns.
             c.execute("UPDATE meta SET value = value + 1 WHERE key = 'changes'", [])?;
             Ok(())
@@ -1212,6 +1231,10 @@ impl Store {
                 taken_by
             ],
         )?;
+        // Handed to the user, a refined task is no longer the agent's.
+        if escalated == Some(true) && status.unwrap_or(&current.status) == REFINEMENT {
+            Self::untake(c, id)?;
+        }
         // The events trigger doesn't watch escalated: one that changes in place is written here.
         let escalation = status.is_none() && escalated.is_some_and(|e| e != current.escalated);
         let waits = match &patch.waits_on {
@@ -1339,9 +1362,15 @@ impl Store {
         self.next_task_matching(project_id, "", None)
     }
 
-    /// The todo tasks for agents that match `query`, from FROM on, with its values. `hidden` is
+    /// The tasks for agents in the column `status` that match `query`, from FROM on, with its values. `hidden` is
     /// what Settings turns off, which agents can't filter through.
-    fn agents_todo(&self, project_id: Option<i64>, query: &str, hidden: &[String]) -> Result<(String, Vec<Value>)> {
+    fn agents_tasks(
+        &self,
+        status: &str,
+        project_id: Option<i64>,
+        query: &str,
+        hidden: &[String],
+    ) -> Result<(String, Vec<Value>)> {
         let filter = if query.trim().is_empty() {
             Filter::default()
         } else {
@@ -1353,14 +1382,14 @@ impl Store {
              WHERE t.status = ?1 AND t.human = 0 AND (?2 IS NULL OR t.project_id = ?2){}",
             filter.sql
         );
-        let mut values: Vec<Value> = vec![STATUSES[0].to_string().into(), project_id.into()];
+        let mut values: Vec<Value> = vec![status.to_string().into(), project_id.into()];
         values.extend(filter.values.into_iter().map(Value::from));
         Ok((sql, values))
     }
 
     /// How many tasks `next_task` skips because they wait on others.
     pub fn waiting_in_todo(&self, project_id: Option<i64>, query: &str) -> Result<i64> {
-        let (todo, values) = self.agents_todo(project_id, query, &self.hidden_properties()?)?;
+        let (todo, values) = self.agents_tasks(STATUSES[0], project_id, query, &self.hidden_properties()?)?;
         let sql = format!("SELECT count(*) {todo} AND {WAITING}");
         Ok(self.conn.query_row(&sql, rusqlite::params_from_iter(values), |r| r.get(0))?)
     }
@@ -1376,7 +1405,7 @@ impl Store {
     ) -> Result<Option<Task>> {
         let taken_by = taken_by.map(str::trim).filter(|n| !n.is_empty());
         let hidden = self.hidden_properties()?;
-        let (todo, values) = self.agents_todo(project_id, query, &hidden)?;
+        let (todo, values) = self.agents_tasks(STATUSES[0], project_id, query, &hidden)?;
         let first = if hidden.iter().any(|p| p == "priority") { "" } else { BY_PRIORITY };
         let to = STATUSES[1];
         let id = self.write(|c| {
@@ -1395,6 +1424,80 @@ impl Store {
             Ok(id)
         })?;
         id.map(|id| self.get_task(id)).transpose()
+    }
+
+    fn untake(c: &Connection, id: i64) -> Result<()> {
+        c.execute("UPDATE tasks SET taken_by = NULL WHERE id = ?1 AND taken_by IS NOT NULL", [id])?;
+        Ok(())
+    }
+
+    fn refining(&self) -> Result<()> {
+        if self.statuses.iter().any(|s| s == REFINEMENT) {
+            return Ok(());
+        }
+        Err(Error::Invalid("the refinement column is off; the user can turn it on in Settings, under Board".into()))
+    }
+
+    /// Takes the top refinement task no agent has and that isn't waiting for the user, ranked as
+    /// in `next_task_matching`. It stays in the column, with `taken_by` as its claim. What it
+    /// waits on doesn't matter: a blocked task can still be made clearer.
+    pub fn refine_next(&self, project_id: Option<i64>, query: &str, taken_by: &str) -> Result<Option<Task>> {
+        self.refining()?;
+        let hidden = self.hidden_properties()?;
+        let (tasks, values) = self.agents_tasks(REFINEMENT, project_id, query, &hidden)?;
+        let first = if hidden.iter().any(|p| p == "priority") { "" } else { BY_PRIORITY };
+        let patch = TaskPatch { taken_by: Some(taken_by.into()), ..Default::default() };
+        let edit = self.check_edit(&patch)?;
+        let id = self.write(|c| {
+            let sql = format!(
+                "SELECT t.id {tasks} AND NOT t.escalated AND t.taken_by IS NULL ORDER BY {first}t.position LIMIT 1"
+            );
+            let id: Option<i64> = c.query_row(&sql, rusqlite::params_from_iter(values), |r| r.get(0)).optional()?;
+            if let Some(id) = id {
+                self.apply_edit(c, id, &edit)?;
+            }
+            Ok(id)
+        })?;
+        id.map(|id| self.get_task(id)).transpose()
+    }
+
+    /// Takes the refinement task the user named, even one already refined, for another round.
+    pub fn refine_task(&self, id: i64, taken_by: &str) -> Result<Task> {
+        self.refining()?;
+        let patch = TaskPatch { taken_by: Some(taken_by.into()), escalated: Some(false), ..Default::default() };
+        let edit = self.check_edit(&patch)?;
+        self.write(|c| {
+            let task = self.get_task(id)?;
+            let key = task.key();
+            if task.status != REFINEMENT {
+                return Err(Error::Invalid(format!("{key} is in {}, not in refinement", task.status)));
+            }
+            if task.human {
+                return Err(Error::Invalid(format!("{key} is for the user, not for agents")));
+            }
+            if let Some(by) = &task.taken_by {
+                return Err(Error::Invalid(format!(
+                    "{key} is already being refined by {by}; if that agent stopped, the user can press Refine again on it"
+                )));
+            }
+            self.apply_edit(c, id, &edit)
+        })?;
+        self.get_task(id)
+    }
+
+    /// The user wants another round, or the agent refining it stopped: free for `refine_next` again.
+    pub fn refine_again(&self, id: i64) -> Result<Task> {
+        let patch = TaskPatch { escalated: Some(false), ..Default::default() };
+        let edit = self.check_edit(&patch)?;
+        self.write(|c| {
+            let task = self.get_task(id)?;
+            if task.status != REFINEMENT {
+                return Err(Error::Invalid(format!("{} is in {}, not in refinement", task.key(), task.status)));
+            }
+            self.apply_edit(c, id, &edit)?;
+            Self::untake(c, id)
+        })?;
+        self.get_task(id)
     }
 
     pub fn delete_task(&self, id: i64) -> Result<Task> {
@@ -3292,6 +3395,90 @@ mod tests {
         assert!(s.set_column(BACKLOG, false).is_err());
         s.delete_task(backlog.id).unwrap();
         s.set_column(BACKLOG, false).unwrap();
+    }
+
+    #[test]
+    fn a_refinement_task_is_taken_in_place_and_waits_for_the_user() {
+        let (dir, s) = store();
+        assert!(s.refine_next(None, "", "a").unwrap_err().to_string().contains("off"));
+        s.set_column(BACKLOG, true).unwrap();
+        s.set_column(REFINEMENT, true).unwrap();
+        let s = Store::open(&dir.path().join("kanzo.db"), None).unwrap();
+        assert_eq!(s.statuses(), ["backlog", "refinement", "todo", "doing", "review", "done"]);
+        let api = s.create_project("api", "", None).unwrap();
+        let rough = |title: &str, priority: Option<&str>, human: bool| {
+            let patch = TaskPatch {
+                status: Some(REFINEMENT.into()),
+                priority: priority.map(Into::into),
+                human: Some(human),
+                ..Default::default()
+            };
+            s.create_task_in(api.id, title, patch).unwrap().id
+        };
+        let (_mine, low, high) =
+            (rough("mine", None, true), rough("low", None, false), rough("high", Some("P0"), false));
+        let by = |id| s.get_task(id).unwrap().taken_by;
+
+        assert!(s.next_task(None).unwrap().is_none(), "nobody starts on an unrefined task");
+        let first = s.refine_next(None, "", "one").unwrap().unwrap();
+        assert_eq!((first.id, first.status.as_str(), first.taken_by.as_deref()), (high, REFINEMENT, Some("one")));
+        assert_eq!(s.refine_next(None, "", "two").unwrap().map(|t| t.id), Some(low));
+        assert!(s.refine_next(None, "", "three").unwrap().is_none(), "both taken, and one is human");
+        assert!(s.refine_task(high, "two").unwrap_err().to_string().contains("already being refined by one"));
+
+        // An edit or a new place in the column keeps the claim.
+        s.update_task(high, TaskPatch { description: Some("clear".into()), ..Default::default() }).unwrap();
+        s.move_task(high, REFINEMENT, Some(low)).unwrap();
+        assert_eq!(by(high).as_deref(), Some("one"));
+
+        // Handed to the user: no longer taken, and no agent picks it up again.
+        let ready = s.update_task(high, TaskPatch { escalated: Some(true), ..Default::default() }).unwrap();
+        assert_eq!((ready.status.as_str(), ready.escalated, ready.taken_by), (REFINEMENT, true, None));
+        assert!(s.refine_next(None, "", "three").unwrap().is_none());
+
+        // Another round, by the button or by name.
+        let last = s.events_since(0, None, 1000).unwrap().last().unwrap().id;
+        let again = s.refine_again(high).unwrap();
+        assert_eq!((again.escalated, again.taken_by), (false, None));
+        assert_eq!(s.events_since(last, None, 1000).unwrap().len(), 1, "so a new escalation notifies again");
+        assert_eq!(s.refine_next(None, "", "three").unwrap().map(|t| t.id), Some(high));
+        s.update_task(high, TaskPatch { escalated: Some(true), ..Default::default() }).unwrap();
+        assert!(!s.refine_task(high, "four").unwrap().escalated);
+
+        // The user's move ends it, wherever it goes.
+        assert_eq!(s.move_task(high, "todo", None).unwrap().taken_by, None);
+        assert!(s.refine_task(high, "x").unwrap_err().to_string().contains("not in refinement"));
+        s.move_task(low, "doing", None).unwrap();
+        assert_eq!(by(low), None, "whoever refined it isn't doing it");
+        let took = s.next_task_matching(None, "", Some("worker")).unwrap().unwrap();
+        assert_eq!((took.id, took.taken_by.as_deref()), (high, Some("worker")));
+        assert!(s.set_column(REFINEMENT, false).is_err(), "the human one is still there");
+    }
+
+    #[test]
+    fn two_agents_never_refine_the_same_task() {
+        let (dir, s) = store();
+        s.set_column(REFINEMENT, true).unwrap();
+        let path = dir.path().join("kanzo.db");
+        let s = Store::open(&path, None).unwrap();
+        let api = s.create_project("api", "", None).unwrap();
+        for i in 0..20 {
+            let patch = TaskPatch { status: Some(REFINEMENT.into()), ..Default::default() };
+            s.create_task_in(api.id, &format!("t{i}"), patch).unwrap();
+        }
+        let agents: Vec<_> = (0..4)
+            .map(|n| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let s = Store::open(&path, None).unwrap();
+                    (0..5).map(|_| s.refine_next(None, "", &format!("a{n}")).unwrap().unwrap().id).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut ids: Vec<i64> = agents.into_iter().flat_map(|a| a.join().unwrap()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 20);
     }
 
     #[test]

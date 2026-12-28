@@ -364,6 +364,24 @@ struct NextTaskArgs {
     filter: Option<String>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct RefineTaskArgs {
+    /// Like api#12, to refine that one; without it, the top one.
+    #[schemars(with = "Option<String>")]
+    id: Option<TaskKey>,
+    /// Slug, or "all".
+    project: Option<String>,
+    /// As in list_tasks, like tag:bug.
+    filter: Option<String>,
+}
+
+/// Sent with each task to refine, so sessions that never refine one don't pay for it.
+const REFINE: &str = "Refine this task; don't do it. Read the code it touches, then use update_task to set a clear \
+    title and a description with: goal, context (files, constraints), acceptance criteria, how to verify, and \
+    open questions. Keep the user's intent, and quote their original text at the end. Don't guess what only the user \
+    can decide: ask it as a question. Finish with update_task escalated true and a comment with what you changed and \
+    your questions. Leave it in refinement: only the user moves it on.";
+
 impl Kanzo {
     /// Drops rmcp's `$schema` line and the `null` of optional fields: agents read this list in
     /// every session, so each byte counts.
@@ -589,6 +607,16 @@ impl Kanzo {
             .run(move |_, store| {
                 let before = args.id.find(store)?;
                 let status = args.status.map(|s| s.trim().to_ascii_lowercase());
+                // The user approves a refined task by moving it on the board.
+                if before.status == store::REFINEMENT
+                    && status.as_deref().is_some_and(|s| s != store::REFINEMENT && s != store::CLOSED)
+                {
+                    return Err(Error::Invalid(format!(
+                        "{} is in refinement: only the user moves it on, on the board. When it's ready, or you have \
+                         questions, pass escalated true and a comment, without status.",
+                        before.key()
+                    )));
+                }
                 // Moving a task into doing takes it.
                 let taken_by = client.filter(|_| status.as_deref() == Some("doing") && before.status != "doing");
                 let project = args.project.as_deref().map(str::trim).filter(|p| !p.is_empty());
@@ -670,6 +698,34 @@ impl Kanzo {
                         })
                     }
                 }
+            })
+            .await)
+    }
+
+    #[tool(description = "Take a rough task in refinement, P0 first, to make it clear for the user, not to do it.")]
+    async fn refine_task(
+        &self,
+        Parameters(args): Parameters<RefineTaskArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        // The name is the claim, so there is always one.
+        let taken_by = client_name(&context).unwrap_or_else(|| "agent".into());
+        Ok(self
+            .run_for(&context.extensions, move |ctx, store| {
+                let task = if let Some(id) = &args.id {
+                    store.refine_task(id.find(store)?.id, &taken_by)?
+                } else {
+                    let project = ctx.scope(store, args.project.as_deref())?;
+                    let filter = args.filter.as_deref().unwrap_or("");
+                    match store.refine_next(project.as_ref().map(|p| p.id), filter, &taken_by)? {
+                        Some(task) => task,
+                        None => {
+                            let scope = project.map_or("any project".into(), |p| p.slug);
+                            return Ok(format!("Nothing to refine for {scope}."));
+                        }
+                    }
+                };
+                Ok(format!("{REFINE}\n\n{}", task_detail(ctx, store, &task)?))
             })
             .await)
     }
@@ -1076,6 +1132,45 @@ mod tests {
     }
 
     #[test]
+    fn agents_refine_a_task_and_only_the_user_moves_it_on() {
+        block_on(async {
+            let (dir, home, task) = board();
+            let mut agent = Agent::start(home.clone(), dir.path());
+            let mut call = async |name: &str, args: Value| -> String {
+                let params = json!({ "name": name, "arguments": args, "_meta": stateless(Some("claude-code")) });
+                let message = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params });
+                let reply = agent.send(message).await.unwrap();
+                reply["result"]["content"][0]["text"].as_str().unwrap().to_string()
+            };
+            let off = call("refine_task", json!({ "project": "api" })).await;
+            assert!(off.contains("Settings"), "{off}");
+
+            home.store().unwrap().set_column(store::REFINEMENT, true).unwrap();
+            assert_eq!(call("refine_task", json!({ "project": "api" })).await, "Nothing to refine for api.");
+            let early = call("refine_task", json!({ "id": "api#1" })).await;
+            assert_eq!(early, "api#1 is in todo, not in refinement");
+            home.store().unwrap().move_task(task.id, store::REFINEMENT, None).unwrap();
+
+            let taken = call("refine_task", json!({ "project": "api" })).await;
+            assert!(taken.starts_with("Refine this task; don't do it."), "{taken}");
+            assert!(taken.contains("api#1 Ship it\nstatus: refinement, taken by claude-code"), "{taken}");
+            assert_eq!(call("next_task", json!({ "project": "api" })).await, "Nothing in todo for api.");
+
+            for status in ["todo", "doing", "review", "done"] {
+                let refused = call("update_task", json!({ "id": "api#1", "status": status, "title": "x" })).await;
+                assert!(refused.contains("only the user moves it on"), "{status}: {refused}");
+            }
+            let ready = json!({ "id": "api#1", "description": "Goal", "escalated": true, "comment": "Which site?" });
+            assert_eq!(call("update_task", ready).await, "Updated api#1: Ship it\nComment added as claude-code.");
+            let now = home.store().unwrap().get_task(task.id).unwrap();
+            assert_eq!((now.title.as_str(), now.status.as_str()), ("Ship it", store::REFINEMENT));
+            assert_eq!((now.escalated, now.taken_by), (true, None));
+            assert_eq!(call("refine_task", json!({ "project": "api" })).await, "Nothing to refine for api.");
+            assert!(call("refine_task", json!({ "id": "api#1" })).await.contains(": Which site?"));
+        });
+    }
+
+    #[test]
     fn agents_see_what_a_task_waits_on_and_why_nothing_is_ready() {
         block_on(async {
             let (dir, home, blocker) = board();
@@ -1405,9 +1500,9 @@ mod tests {
     }
 
     #[test]
-    fn update_task_takes_an_optional_comment_and_escalation_and_the_tool_list_keeps_ten_tools() {
+    fn update_task_takes_an_optional_comment_and_escalation_and_the_tool_list_keeps_eleven_tools() {
         let router = Kanzo::tools();
-        assert_eq!(router.map.len(), 10);
+        assert_eq!(router.map.len(), 11);
         let route = router.map.values().find(|r| r.attr.name == "update_task").unwrap();
         let schema = &route.attr.input_schema;
         assert_eq!(schema["properties"]["comment"]["type"], "string");

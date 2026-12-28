@@ -14,8 +14,8 @@
   let theme;
   try { theme = localStorage.getItem("kanzo.theme"); } catch {}
   const dark = theme === "dark" || (theme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
-  document.querySelector('meta[name="theme-color"]').content = dark ? "#000000" : "#f9f9f9";
+  document.documentElement.dataset.theme = theme === "gray" ? "gray" : dark ? "dark" : "light";
+  document.querySelector('meta[name="theme-color"]').content = theme === "gray" ? "#232323" : dark ? "#000000" : "#f9f9f9";
 })();
 </script>
 <style>
@@ -33,6 +33,14 @@
   --text: #ececec; --muted: #a1a1a1; --faint: #6e6e6e; --border: #1f1f1f; --card-border: transparent;
   --accent: #ffffff; --accent-text: #000000; --danger: #f87171; --danger-bg: rgba(248, 113, 113, .1);
   --waits: #f5a524; --link: #7ab7ff; --code: #1c1c1c; --shadow: 0 10px 30px rgba(0,0,0,.6);
+  color-scheme: dark;
+}
+:root[data-theme="gray"] {
+  --bg: #181818; --sidebar: #232323; --col: #1f1f1f; --card: #282828; --card-hover: #2f2f2f; --panel: #1f1f1f;
+  --field: #282828; --hover: #2d2d2d; --active: #393939; --menu: #2b2b2b;
+  --text: #ececec; --muted: #acacac; --faint: #858585; --border: #303030; --card-border: transparent;
+  --accent: #ececec; --accent-text: #181818; --danger: #f87171; --danger-bg: rgba(248, 113, 113, .1);
+  --waits: #f5a524; --link: #7ab7ff; --code: #2b2b2b; --shadow: 0 10px 30px rgba(0,0,0,.45);
   color-scheme: dark;
 }
 * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--active) transparent; }
@@ -324,6 +332,18 @@ html:not([data-hide~="waiting"]) .card.waiting:not(:hover) { opacity: .6; }
 .tag.url { gap: 4px; color: var(--text); text-decoration: none; }
 .tag.url:hover { background: var(--active); }
 .tag.url .icon svg { width: 12px; height: 12px; }
+.column { position: relative; }
+.zones { position: absolute; z-index: 2; inset: 44px 8px 8px; display: flex; flex-direction: column; gap: 6px; min-height: 240px; background: var(--col); }
+.zone {
+  flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; padding: 8px;
+  border: 2px dashed color-mix(in srgb, var(--text) 25%, var(--menu)); border-radius: 12px; background: var(--menu); color: var(--muted); text-align: center; font-size: 12px;
+}
+.zone > * { pointer-events: none; }
+.zone b { color: var(--text); font-size: 14px; font-weight: 600; }
+.zone.last { border-color: var(--link); background: color-mix(in srgb, var(--link) 12%, var(--menu)); }
+.zone.last .icon { color: var(--link); }
+.zone.over { border-style: solid; border-color: var(--text); background: color-mix(in srgb, var(--text) 12%, var(--menu)); }
+.zone.last.over { border-color: var(--link); background: color-mix(in srgb, var(--link) 28%, var(--menu)); }
 .drop-line { height: 2px; background: var(--text); border-radius: 2px; margin: -4px 4px; }
 .empty {
   margin: auto; text-align: center; color: var(--muted); max-width: 380px; padding: 40px 20px;
@@ -331,7 +351,7 @@ html:not([data-hide~="waiting"]) .card.waiting:not(:hover) { opacity: .6; }
 .empty h1 { color: var(--text); font-size: 22px; font-weight: 600; letter-spacing: -.01em; }
 
 .panel {
-  position: fixed; top: 0; right: 0; bottom: 0; width: min(var(--panel-width, 500px), 100vw); background: var(--panel);
+  position: fixed; top: 0; right: 0; bottom: 0; width: min(var(--panel-width, 720px), 100vw); background: var(--panel);
   border-left: 1px solid var(--border); box-shadow: var(--shadow);
   display: flex; flex-direction: column; transform: translateX(100%); transition: transform .18s ease-out;
   z-index: 10;
@@ -360,7 +380,13 @@ html:not([data-hide~="waiting"]) .card.waiting:not(:hover) { opacity: .6; }
 .props { display: grid; grid-template-columns: 96px 1fr; gap: 8px 12px; align-items: center; color: var(--muted); }
 .props select { width: auto; padding: 4px 30px 4px 12px; border-radius: 99px; text-transform: capitalize; }
 .props span { color: var(--text); }
-.props > [data-prop] { display: contents; }
+.card .hand { flex: none; display: inline-flex; margin: -1px -4px 0 0; padding: 3px; border: 0; border-radius: 7px; background: none; color: var(--faint); cursor: pointer; }
+.card .hand:hover, .card .hand:focus-visible { background: var(--active); color: var(--text); }
+.card.open .hand:hover { background: var(--hover); }
+.card .hand .icon svg { width: 15px; height: 15px; }
+html:not(.can-hand) .hand { display: none; }
+#p-hand { padding: 5px 12px; font-size: 13px; white-space: nowrap; }
+.props > [data-prop], .props > #p-refine-row { display: contents; }
 [data-hide~="description"] .desc, [data-hide~="description"] [data-prop="description"],
 [data-hide~="tags"] [data-prop="tags"], [data-hide~="url"] [data-prop="url"],
 [data-hide~="priority"] .prio, [data-hide~="priority"] [data-prop="priority"],
@@ -388,9 +414,48 @@ html:not([data-hide~="waiting"]) .card.waiting:not(:hover) { opacity: .6; }
   display: flex; align-items: center; gap: 8px;
 }
 .section h3 .count { color: var(--faint); font-weight: 400; }
-.comment { padding: 10px 0; }
-.comment:first-child { padding-top: 0; }
-.comment .who { font-size: 12px; color: var(--faint); margin-bottom: 2px; display: flex; align-items: center; gap: 4px; }
+/* A chat: agents on the left in their color, the user on the right in a bubble. */
+#p-comments { display: flex; flex-direction: column; gap: 22px; }
+#p-comments:not(:empty) { padding: 6px 0 18px; }
+.by-claude { --who: #d97757; }
+.by-gemini { --who: #4a86f7; }
+.by-agent { --who: #8a8a83; }
+.by-me { --who: var(--link); }
+.comment { display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 4px 12px; font-size: 15px; line-height: 1.6; }
+.comment > * { grid-column: 2; }
+.avatar {
+  display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; flex: none;
+  background: color-mix(in srgb, var(--who) 22%, transparent); color: color-mix(in srgb, var(--who) 80%, var(--text));
+  font-size: 14px; font-weight: 700; line-height: 1;
+}
+.avatar .icon svg { width: 16px; height: 16px; }
+.comment .avatar { grid-column: 1; grid-row: 1 / span 3; }
+.comment .who { min-height: 30px; font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 8px; }
+.comment .said { padding: 12px 16px; border-radius: 4px 16px 16px; background: var(--card); border: 1px solid var(--border); overflow-wrap: anywhere; }
+.comment.mine { grid-template-columns: minmax(0, 1fr) 30px; padding-left: 15%; }
+.comment.mine > * { grid-column: 1; justify-self: end; }
+.comment.mine .avatar { grid-column: 2; }
+.comment.mine .who { flex-direction: row-reverse; }
+.comment.mine .remove { margin: 0 auto 0 0; }
+.comment.mine .said { border-radius: 16px 4px 16px 16px; border-color: transparent; background: color-mix(in srgb, var(--who) 18%, var(--panel)); }
+.comment .via { color: var(--faint); font-size: 12px; }
+.comment .reply { color: var(--muted); }
+.comment .reply + .remove { margin-left: 0; margin-right: 0; }
+.comment.mine .reply { order: 1; margin: 0 auto 0 0; }
+.comment.mine .reply + .remove { order: 2; margin: 0 -4px 0 0; }
+.comment .reply:hover { color: var(--text); background: var(--hover); }
+.said blockquote { margin: 0 0 8px; padding: 6px 12px; border-left-color: color-mix(in srgb, var(--text) 35%, transparent); border-radius: 0 8px 8px 0; background: color-mix(in srgb, var(--text) 6%, transparent); font-size: 13px; }
+.said blockquote.linked { cursor: pointer; }
+.said blockquote.linked:hover { background: color-mix(in srgb, var(--text) 11%, transparent); }
+.flash .said { animation: flash 1.6s ease-out; }
+@keyframes flash { 0%, 40% { box-shadow: 0 0 0 2px var(--link); } }
+.replying { display: flex; align-items: center; gap: 8px; margin: 0 14px; padding: 12px 0 8px; border-bottom: 1px solid var(--border); font-size: 13px; color: var(--muted); }
+.replying[hidden] { display: none; }
+.replying .quoted { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.replying b { color: var(--text); font-weight: 600; margin-right: 4px; }
+.replying .ghost { width: auto; padding: 4px; }
+.replying .ghost .icon svg { width: 14px; height: 14px; }
+.mention { padding: 1px 5px; border-radius: 6px; background: color-mix(in srgb, var(--who) 20%, transparent); color: color-mix(in srgb, var(--who) 75%, var(--text)); font-weight: 600; }
 .comment .remove {
   margin-left: auto; padding: 3px; border: 0; border-radius: 6px; background: none; color: var(--faint);
   visibility: hidden;
@@ -399,7 +464,43 @@ html:not([data-hide~="waiting"]) .card.waiting:not(:hover) { opacity: .6; }
 .comment .remove:hover { color: var(--danger); background: var(--danger-bg); }
 .comment .remove .icon svg { width: 14px; height: 14px; }
 @media (hover: none) { .comment .remove { visibility: visible; } }
-.comment .who b { color: var(--text); font-weight: 600; }
+#p-runs { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+#p-runs:not(:empty) { padding: 6px 0 12px; }
+.run { display: flex; align-items: center; gap: 12px; width: 100%; font-size: 14px; color: var(--muted); }
+.run b { color: color-mix(in srgb, var(--who) 70%, var(--text)); font-weight: 600; }
+.run .says { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.run .lasted { color: var(--faint); font-variant-numeric: tabular-nums; }
+.run .btn { padding: 3px 10px; font-size: 12px; white-space: nowrap; }
+.run.failed .says { color: var(--danger); }
+.pulse { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+.running .pulse { background: #2f9e44; animation: pulse 1.6s ease-in-out infinite; }
+.failed .pulse { background: var(--danger); }
+@keyframes pulse { 50% { opacity: .3; } }
+@media (prefers-reduced-motion: reduce) { .running .pulse { animation: none; } }
+.run-chip { display: flex; align-items: center; gap: 6px; margin-top: 4px; font-size: 12px; font-weight: 500; color: var(--muted); }
+.opens { display: flex; flex-wrap: wrap; gap: 4px 18px; }
+.opens:empty { display: none; }
+.asking { display: flex; flex-direction: column; gap: 10px; width: 100%; }
+.question { padding: 14px 16px; border: 1px solid color-mix(in srgb, var(--who) 55%, var(--border)); border-radius: 14px; background: color-mix(in srgb, var(--who) 9%, transparent); font-size: 14px; }
+.question b { color: color-mix(in srgb, var(--who) 70%, var(--text)); font-weight: 600; }
+.question pre { margin: 10px 0; padding: 10px 12px; max-height: 260px; overflow: auto; border-radius: 8px; background: color-mix(in srgb, var(--text) 8%, transparent); font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.question .about { margin-bottom: 12px; color: var(--muted); font-size: 13px; }
+.question .answers { display: flex; flex-wrap: wrap; gap: 8px; }
+.run-chip.asks { color: #d97757; }
+.run-chip.asks .pulse { background: #d97757; }
+.changes { width: 100%; border: 1px solid var(--border); border-radius: 12px; font-size: 13px; }
+.changes summary { padding: 9px 14px; color: var(--muted); cursor: pointer; }
+.changes button { display: flex; align-items: baseline; gap: 12px; width: 100%; padding: 6px 14px; border: 0; background: none; color: var(--text); font-size: 13px; text-align: left; }
+.changes button:last-child { padding-bottom: 10px; border-radius: 0 0 12px 12px; }
+.changes button:hover { background: var(--hover); }
+.changes .path { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: ui-monospace, Consolas, monospace; }
+.changes .how { color: var(--faint); font-size: 12px; }
+.changes .how.new { color: #2f9e44; }
+.changes .how.deleted { color: var(--danger); }
+.chat-open { display: inline-flex; align-items: center; gap: 6px; padding: 2px 0; border: 0; background: none; color: var(--muted); font-size: 13px; }
+.chat-open:hover { color: var(--text); }
+.chat-open .icon svg { width: 14px; height: 14px; }
+.comment .who b { color: color-mix(in srgb, var(--who) 70%, var(--text)); font-size: 14px; font-weight: 600; }
 .thumbs { display: flex; flex-wrap: wrap; gap: 8px; }
 .thumbs:empty { display: none; }
 #p-images { margin-top: 10px; }
@@ -420,8 +521,12 @@ html:not([data-hide~="waiting"]) .card.waiting:not(:hover) { opacity: .6; }
 .composer { position: relative; margin-top: 6px; background: var(--field); border-radius: 20px; }
 .composer textarea {
   display: block; width: 100%; min-height: 84px; max-height: 50vh; resize: none; border: 0; background: none;
-  padding: 12px 52px 12px 16px;
+  padding: 12px 52px 12px 16px; font-size: 15px;
 }
+#p-mentions { top: auto; bottom: calc(100% + 6px); left: 0; right: auto; width: min(340px, 100%); }
+#p-mentions .result { gap: 10px; }
+#p-mentions .title { flex: none; font-weight: 600; }
+#p-mentions .hint { color: var(--muted); font-size: 12px; }
 .composer textarea::placeholder { color: var(--faint); }
 .composer .send {
   position: absolute; right: 8px; bottom: 8px; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 50%;
@@ -638,6 +743,7 @@ html:not(.ready) aside { visibility: hidden; }
     <span class="key mono" id="p-key"></span>
     <span id="p-project"></span>
     <span class="spacer"></span>
+    <button class="btn hand" id="p-hand" aria-haspopup="menu" hidden>Hand to agent</button>
     <button class="ghost danger" id="p-delete" title="Delete task" aria-label="Delete task"><span class="icon" data-icon="trash"></span></button>
     <button class="ghost" id="p-wide" title="Full width" aria-label="Full width"><span class="icon" data-icon="expand"></span></button>
     <button class="ghost" id="p-close" title="Close (Esc)" aria-label="Close"><span class="icon" data-icon="close"></span></button>
@@ -646,6 +752,7 @@ html:not(.ready) aside { visibility: hidden; }
     <textarea class="inline title-input" id="p-title" rows="1" spellcheck="false" placeholder="Task title"></textarea>
     <div class="props">
       Status <span><select class="field" id="p-status"></select></span>
+      <div id="p-refine-row" hidden>Refinement <span><button class="btn" id="p-refine" title="Give it back to agents, with your comments, or free it from one that stopped">Refine again</button></span></div>
       <div data-prop="priority">Priority <span><select class="field" id="p-priority"><option value="">No priority</option><option>P0</option><option>P1</option><option>P2</option><option>P3</option></select></span></div>
       <div data-prop="tags">Tags <span><input class="inline" id="p-tags" placeholder="Add tags, like bug, ui" autocomplete="off" spellcheck="false"></span></div>
       <div data-prop="url">URL <span><input class="inline" id="p-url" type="url" placeholder="Add a link, like a pull request" autocomplete="off" spellcheck="false"></span></div>
@@ -664,10 +771,13 @@ html:not(.ready) aside { visibility: hidden; }
     <div class="section" data-prop="comments">
       <h3>Comments <span class="count" id="p-comment-count"></span></h3>
       <div id="p-comments"></div>
+      <div id="p-runs" aria-live="polite"></div>
       <form class="composer" id="p-comment-form">
+        <div class="replying" id="p-replying" hidden></div>
         <div class="thumbs" id="p-pending"></div>
-        <textarea id="p-comment" rows="2" placeholder="Add a comment"></textarea>
-        <button class="send" id="p-send" type="submit" title="Send (⌘↵)" aria-label="Send comment" disabled><span class="icon" data-icon="send"></span></button>
+        <textarea id="p-comment" rows="2" placeholder="Add a comment" aria-autocomplete="list" aria-controls="p-mentions"></textarea>
+        <div class="results suggest" id="p-mentions" role="listbox" aria-label="Agents" hidden></div>
+        <button class="send" id="p-send" type="submit" title="Send (Enter). Shift+Enter starts a new line" aria-label="Send comment" disabled><span class="icon" data-icon="send"></span></button>
       </form>
     </div>
   </div>
@@ -692,7 +802,7 @@ html:not(.ready) aside { visibility: hidden; }
           <select class="field" id="settings-theme" style="width:auto" aria-label="Theme">
             <option value="system">System</option>
             <option value="light">Light</option>
-            <option value="dark">Dark</option>
+            <option value="dark">Dark</option><option value="gray">Dark gray</option>
           </select>
         </label>
         <label class="setting" id="settings-notify-row">
@@ -702,6 +812,10 @@ html:not(.ready) aside { visibility: hidden; }
         <label class="setting">
           <span class="text">Backlog column<span>A column before todo, for tasks agents leave alone</span></span>
           <span class="switch"><input type="checkbox" id="settings-backlog" aria-label="Backlog column"><span></span></span>
+        </label>
+        <label class="setting">
+          <span class="text">Refinement column<span>A column before todo, for rough tasks agents make clear and you approve</span></span>
+          <span class="switch"><input type="checkbox" id="settings-refinement" aria-label="Refinement column"><span></span></span>
         </label>
         <label class="setting">
           <span class="text">Closed column<span>A column after done, for tasks that won't be done</span></span>
@@ -781,6 +895,12 @@ html:not(.ready) aside { visibility: hidden; }
       <button class="btn primary" type="submit" id="ask-ok">OK</button>
     </div>
   </form>
+</div>
+<div class="search-dialog" id="repo-dialog" hidden>
+  <div class="search-window" role="dialog" aria-labelledby="repo-title">
+    <label class="search-field"><span class="icon" data-icon="folder"></span><span style="flex:1; min-width:0"><input id="repo-filter" type="search" autocomplete="off" spellcheck="false" aria-labelledby="repo-title"></span></label>
+    <div class="results"><div class="label" id="repo-title"></div><div id="repo-list"></div></div>
+  </div>
 </div>
 <div class="search-dialog" id="search-dialog" hidden>
   <div class="search-window" role="dialog" aria-label="Search tasks">

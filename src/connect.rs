@@ -50,7 +50,7 @@ const AGENTS: &[Agent] = &[
 /// npm installs an agent on Windows as `claude.cmd`, which `Command` doesn't find by its bare name.
 const EXTENSIONS: &[&str] = if cfg!(windows) { &["exe", "cmd", "bat"] } else { &[""] };
 
-fn find(cli: &str, path: &OsStr) -> Option<PathBuf> {
+pub fn find(cli: &str, path: &OsStr) -> Option<PathBuf> {
     std::env::split_paths(path)
         .flat_map(|dir| EXTENSIONS.iter().map(move |ext| dir.join(cli).with_extension(ext)))
         .find(|file| file.is_file())

@@ -1,8 +1,11 @@
+mod agents;
+mod changes;
 mod connect;
 mod export;
 mod home;
 mod mcp;
 mod push;
+mod runs;
 mod service;
 mod share;
 #[cfg(unix)]
