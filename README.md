@@ -158,12 +158,12 @@ Turn on Backlog in Settings for a column agents leave alone, until you move its 
 
 ## Hand a task to an agent yourself
 
-On Windows and macOS, **Hand to agent**, the terminal icon on a card or the button in its panel, starts Claude Code or Gemini (Google's Antigravity CLI, `agy`) on that task, in the project's repo. Claude works with no window, and the task shows what it does. Gemini opens in a terminal, and Claude can too, from the menu. Nothing starts without the click.
+On Windows and macOS, **Hand to agent**, the terminal icon on a card or the button in its panel, starts Claude Code or Gemini (Google's Antigravity CLI, `agy`) on that task, in the project's repo. They work with no window, and the task shows what they do. Claude can also open in a terminal, from the menu. Nothing starts without the click.
 
 - **What Claude may do:** edit files in the repo and run its usual tests and builds. For the rest it uses Claude Code's auto mode, where an automatic check decides. Before it pushes, deletes a folder or discards changes in git, it asks on the task: **Allow** or **Deny**. The check is a judgment, not a wall: Claude can also delete single files, use the web and change files outside the repo.
 - **To be asked about more,** turn off **Auto mode for Claude** in Settings: then it asks about everything but edits in the repo, tests and builds.
-- **Gemini** asks in its terminal. **Auto mode for Gemini**, off at first, starts it in its own auto mode, where it hardly asks, also before it deletes a folder.
-- **What it changed:** the task lists the files. Click one to compare it with how it was before, in VS Code.
+- **Gemini** can't ask while it works, so it writes its questions in its comment, and goes on when you answer with `@gemini`. At first it only edits files. **Auto mode for Gemini** in Settings lets it run commands too, except to push, delete folders or discard changes in git. Like Claude's, its check is a judgment, and it can change files outside the repo.
+- **What an agent changed:** the task lists the files. Click one to compare it with how it was before, in VS Code.
 - **Only after refinement:** on a task in refinement it only reads, and Kanzo checks that on the board.
 
 The first time, it asks which of this computer's git repos the project is, or for a folder's path; **Change repo…** in the same menu picks another. Each computer remembers its own, under `[folders]` in `config.toml`. One that joined another board opens agents itself, in its own repos.
@@ -177,8 +177,8 @@ Write `@claude` or `@gemini` in a comment, and that agent reads the task and ans
 - **Enter** sends a comment, **Shift+Enter** starts a new line.
 - **Reply** on a comment quotes it, or the part of it you selected, and mentions its agent.
 - **One chat per agent and task:** refining, the work in a terminal and later mentions continue the same one, until you pick a new chat.
-- **Only you start one:** a mention in an agent's comment does nothing. One agent runs at a time, the others wait, and one still going after 20 minutes is stopped, or 90 for Claude at work, without the time it waits for you.
-- **What it can do:** read the project's repo and update the task. Once the task is out of refinement, a mention lets Claude work on it as **Hand to agent** does; Gemini never changes files or runs commands from a comment. Gemini can also read outside the repo, except folders like `~/.ssh`.
+- **Only you start one:** a mention in an agent's comment does nothing. One agent runs at a time, the others wait, and one still going after 20 minutes is stopped, or 90 for one at work, without the time it waits for you.
+- **What it can do:** read the project's repo and update the task. Once the task is out of refinement, a mention lets the agent work on it, as **Hand to agent** does. Gemini can also read outside the repo, except folders like `~/.ssh`.
 - **Where:** on the computer whose board page you write on, Windows or macOS, with that computer's repos and logins. Each computer has its own chats.
 - **In the task:** what the agent is doing, **Stop**, and **Open Claude's chat in a terminal**, to go on with it there.
 

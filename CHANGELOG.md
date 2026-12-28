@@ -1,3 +1,7 @@
+## 0.4.3+refinement.16
+
+Gemini does the work on a task in the task too, with no terminal. It can't ask while it works, so it writes its questions in its comment and goes on when you answer. It only edits files until **Auto mode for Gemini** in Settings lets it run commands.
+
 ## 0.4.3+refinement.15
 
 **Auto mode for Gemini** in Settings starts it in its own auto mode when it opens in a terminal. It's off until you turn it on: Gemini then hardly asks, also before it deletes.

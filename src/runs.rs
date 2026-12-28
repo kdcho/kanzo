@@ -3,9 +3,9 @@
 //! task, may change only the task, and its last message becomes its comment. The next mention
 //! continues the same chat.
 //!
-//! Once a task is out of refinement, Claude also does the work this way: it edits the repo and
-//! runs its tests, and for anything else asks the user on the task. Gemini can't ask, and its
-//! rules don't keep it in the folder, so it works in a terminal.
+//! Once a task is out of refinement, they also do the work this way. Claude asks the user on the
+//! task about what it may not do by itself. Gemini can't ask while it runs: what it may not do is
+//! refused, and it asks in the comment it ends with.
 //!
 //! Only the page of this computer starts one, right after the user's own comment: an agent's
 //! comment never does. One runs at a time, and the others wait.
@@ -127,6 +127,14 @@ const ASKS_AUTO: [&str; 34] = [
     "git stash drop",
     "git stash clear",
     "git branch -D",
+];
+
+/// What Gemini is refused in its auto mode, for the same reasons. Its rules match the start of a
+/// command unless they are a regex.
+const REFUSED: [&str; 3] = [
+    r"(?i).*\bgit\s+(-\S+\s+(\S+\s+)?)*(push|reset|clean|checkout|restore|stash\s+(drop|clear))\b.*",
+    r".*\bgit\s+(-\S+\s+(\S+\s+)?)*branch\s.*-D\b.*",
+    r"(?i).*\b(rm|ri|rd|rmdir|del|erase|Remove-Item)\b.*\s(--?(r|fr)|/s\b).*",
 ];
 
 /// What an agent may call on the board. Not add_comment: its last message is posted for it.
@@ -444,9 +452,6 @@ impl Runs {
 
     /// Queues an agent on a task. One already waiting there will read the newest comment anyway.
     pub fn ask(self: &Arc<Self>, ask: Ask) -> Result<(), String> {
-        if ask.why == Why::Work && ask.agent != Agent::Claude {
-            return Err(format!("{} works in a terminal", ask.agent.name()));
-        }
         let folder = agents::folder_of(&self.home, &ask.task)?;
         let host = board_of(&self.home, ask.shared)?;
         let mut inner = self.lock();
@@ -620,10 +625,10 @@ impl Runs {
         }
     }
 
-    /// Whether the agent may change the repo: only Claude, and only on a task that the user moved
-    /// out of refinement. The board says so, not the page.
+    /// Whether the agent may change the repo: only on a task that the user moved out of
+    /// refinement. The board says so, not the page.
     async fn works(&self, job: &Job) -> Result<bool, String> {
-        if job.ask.agent != Agent::Claude || job.ask.why == Why::Refine {
+        if job.ask.why == Why::Refine {
             return Ok(false);
         }
         let task = self.task(job).await?;
@@ -710,11 +715,15 @@ impl Runs {
         let auto = works && self.home.auto_mode(agent).unwrap_or_default();
         let mut said = prompt(&job.ask, works, auto);
         if agent == Agent::Gemini {
-            said += &gemini_reads(&job.ask.task, &job.folder).await;
+            said += &gemini_reads(&job.ask.task, &job.folder, !auto).await;
         }
         let kanzo = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut cmd = Command::new(exe);
         cmd.args(arguments(agent, works, auto, session, &said, &kanzo, &self.home.dir)).env("PATH", &path);
+        if agent == Agent::Gemini && auto && job.folder.join(".git").is_dir() {
+            // Its sandbox keeps commands out of .git, also those that create the task's branch.
+            cmd.args(["--add-dir", ".git"]);
+        }
         // For the `kanzo mcp` in Gemini's own settings: the same board as this one.
         cmd.env("KANZO_HOME", &self.home.dir);
         cmd.current_dir(&job.folder).kill_on_drop(true);
@@ -733,8 +742,9 @@ impl Runs {
             String::from_utf8_lossy(&text).trim().to_string()
         });
         // One that works gets JSON on stdin, which stays open for the user's answers.
+        let asks = works && agent == Agent::Claude;
         let mut to = None;
-        if works {
+        if asks {
             let (send, mut lines) = mpsc::unbounded_channel::<Value>();
             let _ = send.send(json!({ "type": "user", "message": { "role": "user", "content": said } }));
             tokio::spawn(async move {
@@ -773,11 +783,11 @@ impl Runs {
                 self.doing(job.id, doing);
             }
             end = news.end.or(end);
-            if works && end.is_some() {
+            if asks && end.is_some() {
                 break;
             }
         }
-        if works && end.is_some() {
+        if asks && end.is_some() {
             // It ends once its stdin does. Something it started and left running ends with it.
             drop(to);
             if let Some(r) = self.lock().runs.iter_mut().find(|r| r.id == job.id) {
@@ -1035,7 +1045,14 @@ fn work_prompt(ask: &Ask, auto: bool) -> String {
              comments, move it to doing and do it. If another agent than you has it, change nothing and say so."
         ),
     };
-    let rest = if auto {
+    let runs = if ask.agent == Agent::Gemini && !auto {
+        "edit files in this repo"
+    } else {
+        "edit files in this repo and run its tests and builds"
+    };
+    let rest = if ask.agent == Agent::Gemini {
+        gemini_may(auto)
+    } else if auto {
         "Stay in this repo unless the task needs more. An automatic check reviews what else you run, and the user is \
          asked on the task before a push, before a folder is deleted and before git throws changes away. Don't look \
          for a way around a no."
@@ -1044,7 +1061,7 @@ fn work_prompt(ask: &Ask, auto: bool) -> String {
          and don't look for a way around a no."
     };
     format!(
-        "{start} You run with no window. From now on you may edit files in this repo and run its tests and builds, also \
+        "{start} You run with no window. From now on you may {runs}, also \
          if you were told before that you can only read. {rest} \
          To keep those questions few and readable, change files with Edit and Write, not with scripts or heredocs, run \
          one short command at a time, and leave temporary files in a folder of the repo that git ignores instead of \
@@ -1056,13 +1073,32 @@ fn work_prompt(ask: &Ask, auto: bool) -> String {
     )
 }
 
+/// Nobody can answer Gemini while it runs, so it asks at the end.
+fn gemini_may(auto: bool) -> &'static str {
+    if auto {
+        "Stay in this repo unless the task needs more. Pushes, deleting folders and git commands that throw changes \
+         away are always refused, and an automatic check may refuse more. Nobody can answer you while you run, so \
+         don't look for a way around a no: go on without it, and if you need it or a decision, ask in your last \
+         message, with numbered questions. The user answers in a comment and you go on in this chat."
+    } else {
+        "You can't run commands, so don't try: say in your last message which tests or builds to run. You can't create \
+         a branch either: if the repo's instructions want one that isn't checked out, change nothing, and ask the user \
+         to create it or to turn on Auto mode for Gemini in Kanzo's settings. Nobody can answer you while you run, so \
+         ask what you need in your last message, with numbered questions. The user answers in a comment and you go on \
+         in this chat."
+    }
+}
+
 /// Gemini has no tool that lists or searches files: it runs commands for that, which it may not
 /// here. So it gets a list of the repo's files to read, in a file, as it can be long. Left to
 /// itself it also hands the reading to a subagent, and ends before that one does.
-async fn gemini_reads(task: &str, folder: &Path) -> String {
+async fn gemini_reads(task: &str, folder: &Path, list: bool) -> String {
     let mut said = " Do all the reading yourself, now: no subagents and no background work, as this session ends with \
                     your last message."
         .to_string();
+    if !list {
+        return said;
+    }
     let mut git = Command::new("git");
     git.arg("-C").arg(folder).args(["ls-files", "--cached", "--others", "--exclude-standard"]);
     git.stdin(Stdio::null()).kill_on_drop(true);
@@ -1141,13 +1177,24 @@ fn arguments(
         }
         Agent::Gemini => {
             // It uses the kanzo server in its own settings: it has no option for one.
-            let allow: Vec<String> = BOARD_TOOLS.iter().map(|t| format!("mcp(kanzo/{t})")).collect();
-            let mut deny: Vec<String> = ["command(*)", "write_file(*)", "read_url(*)"].map(String::from).into();
+            let mut allow: Vec<String> = BOARD_TOOLS.iter().map(|t| format!("mcp(kanzo/{t})")).collect();
+            if works {
+                // It may read outside the repo anyway, but asks about .git, and a question ends the run.
+                allow.push("read_file(*)".into());
+            }
+            let mut deny: Vec<String> = match (works, auto) {
+                (false, _) => ["command(*)", "write_file(*)", "read_url(*)"].map(String::from).into(),
+                (true, false) => ["command(*)", "read_url(*)"].map(String::from).into(),
+                (true, true) => REFUSED.iter().map(|r| format!("command(regex:{r})")).collect(),
+            };
             let home = dirs::home_dir().into_iter();
             let keys = home.flat_map(|h| KEYS.map(|k| h.join(k).to_string_lossy().replace('\\', "/")));
             deny.extend(keys.map(|k| format!("read_file({k})")));
             let settings = json!({ "permissions": { "allow": allow, "deny": deny } }).to_string();
             add(&["--settings", &settings, "--output-format", "stream-json"]);
+            if works {
+                add(&["--mode", if auto { "auto" } else { "accept-edits" }]);
+            }
             if let Some(session) = session {
                 add(&["--conversation", session]);
             }
@@ -1230,8 +1277,10 @@ fn doing(tool: &str, input: &Value) -> String {
         "get_task" | "list_tasks" | "list_projects" => "reading the board".into(),
         "refine_task" => "taking the task".into(),
         "update_task" => "updating the task".into(),
-        "Edit" | "Write" => format!("editing {file}"),
-        "Bash" | "PowerShell" => format!("running {}", field(&["command"]).lines().next().unwrap_or_default()),
+        "Edit" | "Write" | "edit_file" | "write_file" => format!("editing {file}"),
+        "Bash" | "PowerShell" | "run_command" => {
+            format!("running {}", field(&["command", "CommandLine"]).lines().next().unwrap_or_default())
+        }
         "Skill" => format!("using {}", field(&["skill"])),
         other => other.replace('_', " "),
     };
@@ -1360,6 +1409,24 @@ mod tests {
         assert_eq!(said(false, true)["behavior"], "deny");
         let q = question("r2", &json!({ "tool_name": "Bash", "input": { "command": "rm x" } }));
         assert_eq!(q.always, None);
+    }
+
+    #[test]
+    fn gemini_works_without_asking_but_not_without_limits() {
+        let args = |auto| arguments(Agent::Gemini, true, auto, None, "", Path::new("kanzo"), Path::new("data"));
+        let deny = |args: &[String]| {
+            let settings: Value = serde_json::from_str(&args[1]).unwrap();
+            settings["permissions"]["deny"].to_string()
+        };
+        let (edits, auto) = (args(false), args(true));
+        assert!(edits.windows(2).any(|w| w == ["--mode", "accept-edits"]) && deny(&edits).contains("command(*)"));
+        assert!(auto.windows(2).any(|w| w == ["--mode", "auto"]) && !deny(&auto).contains("command(*)"));
+        for args in [&edits, &auto] {
+            assert!(deny(args).contains("/.ssh") && !args.join(" ").contains("dangerously"));
+        }
+        assert!(deny(&auto).contains("push") && deny(&auto).contains("Remove-Item"));
+        assert_eq!(doing("run_command", &json!({ "CommandLine": "go test ./..." })), "running go test ./...");
+        assert_eq!(doing("edit_file", &json!({ "Path": "C:\\code\\a.go" })), "editing a.go");
     }
 
     #[test]

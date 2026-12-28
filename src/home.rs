@@ -38,7 +38,7 @@ mcp_http = true
 # what Claude may run. With false, it asks you about all but edits, tests and builds.
 # auto_mode = true
 
-# The same for Gemini in the terminal it works in. It then hardly asks, also before it deletes.
+# The same for Gemini, which can't ask while it works. With false, it edits files and runs nothing.
 # gemini_auto_mode = false
 
 # The editor that file:/// links in tasks open in, as a full path. Without it,
@@ -172,7 +172,7 @@ impl Home {
         fs::rename(&new, &path).with_context(|| format!("cannot write {}", path.display()))
     }
 
-    /// Whether an agent works in its auto mode: Claude with no window, Gemini in its terminal.
+    /// Whether an agent works in its auto mode: see config.toml.
     pub fn set_auto_mode(&self, agent: Agent, on: bool) -> Result<()> {
         let path = self.config_path();
         let text = fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;

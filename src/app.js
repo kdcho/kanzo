@@ -1296,7 +1296,7 @@ function showZones(t) {
   };
   col.append(el("div", { class: "zones" },
     ...agentsFor(key(t)).map(({ agent, last, resumes }) => zone("agent" + (last ? " last" : ""), "terminal", tr("Start with {0}", AGENT_NAMES[agent]),
-      agent === "claude" ? (resumes ? tr("Continues its chat") : tr("In a new chat")) : (resumes ? tr("Continues its chat in a terminal") : tr("In a terminal")), () => handTo(agent, key(t), "todo"))),
+      resumes ? tr("Continues its chat") : tr("In a new chat"), () => handTo(agent, key(t), "todo"))),
     zone("", "arrow", tr("Move to todo"), tr("Starts nothing"), null)));
 }
 
@@ -1844,11 +1844,10 @@ function toggleHandMenu(button, t) {
 
 $("#p-hand").addEventListener("click", (e) => { if (panelTask) toggleHandMenu(e.currentTarget, panelTask); });
 
-// Agents refine on the board, with no window, and Claude works there too. Gemini can't ask the
-// user anything there, so work opens it in a terminal.
+// Agents refine and work on the board, with no window. Claude can also open in a terminal, from the menu.
 async function handTo(agent, task, status, fresh = false, terminal = false) {
   if (status === "refinement") return startRun(agent, task, "refine");
-  if (agent === "claude" && !terminal && status !== "backlog") return startRun(agent, task, "work", fresh);
+  if (!terminal && (agent === "gemini" || status !== "backlog")) return startRun(agent, task, "work", fresh);
   const project = task.split("#")[0], shared = state.on === "shared";
   if (!folders[project]) return chooseRepo(project, () => handTo(agent, task, status, fresh, terminal));
   try {
