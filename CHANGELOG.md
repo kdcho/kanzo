@@ -1,3 +1,7 @@
+## 0.4.3+refinement.14
+
+A second notification about the same task pops up and sounds again, instead of replacing the first one in silence.
+
 ## 0.4.3+refinement.13
 
 Claude works in its auto mode when it has no window: an automatic check decides what it may run, so it asks far less. It still asks before it pushes, deletes a folder or discards changes in git. **Auto mode for Claude** in Settings turns it off, for the questions as they were.
