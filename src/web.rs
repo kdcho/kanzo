@@ -241,9 +241,13 @@ fn router(home: Home, guard: Arc<Guard>, shutdown: CancellationToken, push: Arc<
         // Agents run on the computer the user clicks on, whichever board the task is on.
         .route(
             "/api/agents",
-            get(|| async { Json(crate::agents::available()) })
+            get(offer_agents)
                 .post(hand_to_agent)
                 .route_layer(middleware::from_fn_with_state(guard.clone(), this_computer)),
+        )
+        .route(
+            "/api/agents/repo",
+            get(repos_here).put(choose_repo).route_layer(middleware::from_fn_with_state(guard.clone(), this_computer)),
         )
         .route("/remote/{*path}", any(remote))
         .merge(board)
@@ -1022,6 +1026,29 @@ struct OpenFile {
 async fn open_file(State(home): Shared, Json(o): Json<OpenFile>) -> Reply {
     blocking(move || home.open_file(&o.path)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({})).into_response())
+}
+
+async fn offer_agents(State(home): Shared) -> Reply {
+    let offer = blocking(move || crate::agents::offer(&home)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(offer).into_response())
+}
+
+async fn repos_here(State(home): Shared) -> Reply {
+    let repos = blocking(move || crate::agents::repos(&home)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(repos).into_response())
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    project: String,
+    folder: String,
+}
+
+async fn choose_repo(State(home): Shared, Json(c): Json<Choice>) -> Reply {
+    let folder = blocking(move || crate::agents::choose(&home, &c.project, &c.folder))
+        .await?
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "folder": folder })).into_response())
 }
 
 #[derive(Deserialize)]

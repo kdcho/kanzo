@@ -153,6 +153,7 @@ function el(tag, attrs = {}, ...children) {
 const ICONS = {
   newProject: '<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.4 2.6a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z"/>',
   board: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M8 7v7M12 7v4M16 7v9"/>',
+  terminal: '<path d="m5 17 5-5-5-5M13 18h7"/>',
   laptop: '<path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/>',
   folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
@@ -699,7 +700,7 @@ function closeMenu() {
 
 // A click on a menu's own button is left to toggle it.
 document.addEventListener("mousedown", (e) => {
-  if (!e.target.closest(".menu, .nav .more, #settings, #network, #network-menu, .project-pick, #p-hand")) closeMenu();
+  if (!e.target.closest(".menu, .nav .more, #settings, #network, #network-menu, .project-pick, .hand")) closeMenu();
 });
 document.addEventListener("mousedown", (e) => {
   if (state.task && e.button === 0 && !e.target.closest("#panel, .card, .menu, .search-dialog")) closeTask();
@@ -1223,6 +1224,7 @@ function card(t, showProject, row) {
       t.human ? el("span", { class: "human-mark", title: tr("Human task: agents skip it") }, icon("human")) : null,
       // On a board card the words get their own line, so a narrow column keeps room for the title.
       row ? escalated : null,
+      handButton(t),
       el("span", { class: "num", title: tr("Copy {0}", key(t)), onclick: (e) => { e.stopPropagation(); copyKey(key(t)); } },
         showProject ? el("span", { class: "dot", style: `background:${projectColor(t.project)}` }) : null, `#${t.id}`)),
     row ? null : escalated,
@@ -1481,7 +1483,7 @@ async function refreshTask() {
   status.replaceChildren(...statuses.map((s) => el("option", { value: s }, s)));
   if (!statuses.includes(task.status)) status.append(el("option", { value: task.status }, task.status));
   status.value = task.status;
-  $("#p-hand").hidden = !agents.length || task.human || ["done", "closed"].includes(task.status);
+  $("#p-hand").hidden = !canHand(task);
   $("#p-refine-row").hidden = task.status !== "refinement" || !(task.escalated || task.taken_by);
   $("#p-human").checked = task.human;
   $("#p-priority").value = priorityLabel(task);
@@ -1517,34 +1519,119 @@ async function deleteComment(c) {
   } catch (err) { toast(err.message); }
 }
 
-// The agents this computer can open a terminal with. None for a guest, whose click would open
-// one on the board's computer, or on a system Kanzo can't do it on.
-let agents = [];
+// The agents this computer can open a terminal with, and each project's folder here. None for a
+// guest, whose click would open one on the board's computer, or on a system Kanzo can't do it on.
+let agents = [], folders = {};
 const AGENT_NAMES = { claude: "Claude", gemini: "Gemini" };
-api("GET", "/agents", null, "local").then((found) => {
-  agents = Array.isArray(found) ? found : [];
-  if (panelTask) refreshTask();
-}).catch(() => {});
+const folderName = (path) => path.split(/[\\/]/).filter(Boolean).pop() || path;
 
-$("#p-hand").addEventListener("click", () => {
-  if (!panelTask || !toggleMenu("$hand")) return;
-  const task = key(panelTask);
+async function loadAgents() {
+  try {
+    const offer = await api("GET", "/agents", null, "local");
+    agents = offer.agents || [];
+    folders = offer.folders || {};
+  } catch { agents = []; }
+  document.documentElement.classList.toggle("can-hand", agents.length > 0);
+}
+loadAgents();
+
+const canHand = (t) => !t.human && !["done", "closed"].includes(t.status);
+
+// On every card, but shown only once loadAgents finds agents.
+function handButton(t) {
+  if (!canHand(t)) return null;
+  return el("button", { type: "button", class: "hand", title: tr("Hand to agent"), "aria-label": tr("Hand to agent"), "aria-haspopup": "menu",
+                        onclick: (e) => { e.stopPropagation(); toggleHandMenu(e.currentTarget, t); } }, icon("terminal"));
+}
+
+function toggleHandMenu(button, t) {
+  if (!toggleMenu(`$hand ${button.id || t.id}`)) return;
+  const { project } = t, task = key(t), folder = folders[project];
+  const item = (label, onclick) => el("button", { type: "button", role: "menuitem", onclick }, label);
   const menu = el("div", { class: "menu", role: "menu", "aria-label": tr("Hand to agent"), tabindex: "-1" },
-    ...agents.map((a) => el("button", { type: "button", role: "menuitem", onclick: () => handTo(a, task) }, AGENT_NAMES[a] || a)));
+    ...agents.map((a) => item(AGENT_NAMES[a] || a, () => {
+      closeMenu();
+      if (folder) handTo(a, task); else chooseRepo(project, () => handTo(a, task));
+    })),
+    el("div", { class: "label", title: folder || null }, folder ? tr("In {0}", folderName(folder)) : tr("No repo chosen for {0}", project)),
+    item(folder ? tr("Change repo…") : tr("Choose repo…"), () => { closeMenu(); chooseRepo(project); }));
   document.body.append(menu);
-  const r = $("#p-hand").getBoundingClientRect();
-  menu.style.top = `${r.bottom + 4}px`;
+  const r = button.getBoundingClientRect();
+  const below = r.bottom + 4 + menu.offsetHeight <= innerHeight;
+  menu.style.top = `${below ? r.bottom + 4 : Math.max(8, r.top - 4 - menu.offsetHeight)}px`;
   menu.style.left = `${Math.max(8, Math.min(r.left, innerWidth - menu.offsetWidth - 8))}px`;
   menu.querySelector("button")?.focus();
-});
+}
+
+$("#p-hand").addEventListener("click", (e) => { if (panelTask) toggleHandMenu(e.currentTarget, panelTask); });
 
 async function handTo(agent, task) {
-  closeMenu();
   try {
     await api("POST", "/agents", { agent, task }, "local");
     toast(tr("{0} opens in a terminal with {1}", AGENT_NAMES[agent] || agent, task));
   } catch (e) { toast(e.message); }
 }
+
+// Which folder on this computer a project's agents open in. `then` runs once one is chosen.
+let repoChoice = null;
+
+async function chooseRepo(project, then) {
+  const choice = repoChoice = { project, then, repos: null };
+  $("#repo-title").textContent = tr("Repo for {0} on this computer", project);
+  $("#repo-filter").placeholder = tr("Filter, or paste a folder's full path");
+  $("#repo-filter").value = "";
+  renderRepos();
+  $("#repo-dialog").hidden = false;
+  $("#repo-filter").focus();
+  let repos = [];
+  try { repos = await api("GET", "/agents/repo", null, "local"); } catch (e) { toast(e.message); }
+  if (repoChoice !== choice) return;
+  // The likely ones first: named like the project.
+  const like = (p) => folderName(p).toLowerCase().includes(project.toLowerCase()) ? 0 : 1;
+  choice.repos = repos.sort((a, b) => like(a) - like(b));
+  renderRepos();
+}
+
+const isPath = (s) => /^["']?(~|\/|[a-z]:[\\/]|\\\\)/i.test(s);
+
+function shownRepos() {
+  const typed = $("#repo-filter").value.trim();
+  if (isPath(typed)) return [typed];
+  return (repoChoice?.repos || []).filter((p) => p.toLowerCase().includes(typed.toLowerCase()));
+}
+
+function renderRepos() {
+  if (!repoChoice) return;
+  const shown = shownRepos(), current = folders[repoChoice.project];
+  $("#repo-list").replaceChildren(...shown.map((p) => el("button", { type: "button", class: "result", onclick: () => pickRepo(p) },
+    el("span", { class: "body" }, el("span", { class: "title" }, folderName(p)), el("span", { class: "desc" }, p)),
+    p === current ? el("span", { class: "meta" }, icon("check")) : null)));
+  if (!shown.length) {
+    $("#repo-list").append(el("div", { class: "note" }, repoChoice.repos ? tr("No git repo found. Paste its folder's full path above.") : tr("Looking for git repos…")));
+  }
+}
+
+async function pickRepo(folder) {
+  const { project, then } = repoChoice;
+  try {
+    const chosen = await api("PUT", "/agents/repo", { project, folder }, "local");
+    folders[project] = chosen.folder;
+  } catch (e) { toast(e.message); return; }
+  closeRepos();
+  if (then) then();
+  else toast(tr("Agents for {0} open in {1}", project, folderName(folders[project])));
+}
+
+function closeRepos() {
+  repoChoice = null;
+  $("#repo-dialog").hidden = true;
+}
+
+$("#repo-filter").addEventListener("input", renderRepos);
+$("#repo-filter").addEventListener("keydown", (e) => {
+  const [first] = shownRepos();
+  if (e.key === "Enter" && !e.isComposing && first) { e.preventDefault(); pickRepo(first); }
+});
 
 // Changed in place, so a button that has the focus keeps it.
 function renderProjectPick(task) {
@@ -2418,7 +2505,7 @@ $("#settings-nav").addEventListener("click", (e) => {
   if (b) showSection(b.dataset.section);
 });
 $("#settings-close").addEventListener("click", closeSettings);
-for (const [dialog, close] of [[$("#project-dialog"), hideNewProject], [$("#search-dialog"), closeSearch],
+for (const [dialog, close] of [[$("#project-dialog"), hideNewProject], [$("#search-dialog"), closeSearch], [$("#repo-dialog"), closeRepos],
                                [$("#settings-dialog"), closeSettings], [$("#ask-dialog"), () => answerAsk?.(false)]]) {
   dialog.addEventListener("mousedown", (e) => { if (e.target === dialog) close(); });
   dialog.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } });

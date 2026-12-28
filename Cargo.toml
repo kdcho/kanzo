@@ -1,6 +1,6 @@
 [package]
 name = "kanzo"
-version = "0.4.3+refinement.2"
+version = "0.4.3+refinement.3"
 edition = "2024"
 rust-version = "1.89"
 description = "Self-hosted kanban for humans and agents. One 5.0 MB binary, starts in 3 ms, zero setup."
@@ -30,7 +30,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["rt", "macros", "net", "signal", "io-util", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
-# Kanzo reads config.toml and never writes TOML.
+# Reads config.toml. toml_edit writes a project's folder there, keeping the user's comments.
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse", "serde"] }
 # Signs Web Push requests (VAPID, ES256), so a browser shows an escalation with the board closed.
 # Only the curve and ECDSA: no PEM, no precomputed tables.
@@ -38,6 +38,7 @@ p256 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
 # Already built for rmcp: the VAPID key's randomness and its base64url.
 getrandom = "0.4.3"
 base64 = "0.23.1"
+toml_edit = "0.25.22"
 
 [dev-dependencies]
 # Already built for rmcp; the CSP test hashes the board's inline script with it.

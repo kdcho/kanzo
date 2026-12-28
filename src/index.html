@@ -360,6 +360,11 @@ html:not([data-hide~="waiting"]) .card.waiting:not(:hover) { opacity: .6; }
 .props { display: grid; grid-template-columns: 96px 1fr; gap: 8px 12px; align-items: center; color: var(--muted); }
 .props select { width: auto; padding: 4px 30px 4px 12px; border-radius: 99px; text-transform: capitalize; }
 .props span { color: var(--text); }
+.card .hand { flex: none; display: inline-flex; margin: -1px -4px 0 0; padding: 3px; border: 0; border-radius: 7px; background: none; color: var(--faint); cursor: pointer; }
+.card .hand:hover, .card .hand:focus-visible { background: var(--active); color: var(--text); }
+.card.open .hand:hover { background: var(--hover); }
+.card .hand .icon svg { width: 15px; height: 15px; }
+html:not(.can-hand) .hand { display: none; }
 #p-hand { padding: 5px 12px; font-size: 13px; white-space: nowrap; }
 .props > [data-prop], .props > #p-refine-row { display: contents; }
 [data-hide~="description"] .desc, [data-hide~="description"] [data-prop="description"],
@@ -639,7 +644,7 @@ html:not(.ready) aside { visibility: hidden; }
     <span class="key mono" id="p-key"></span>
     <span id="p-project"></span>
     <span class="spacer"></span>
-    <button class="btn" id="p-hand" aria-haspopup="menu" hidden>Hand to agent</button>
+    <button class="btn hand" id="p-hand" aria-haspopup="menu" hidden>Hand to agent</button>
     <button class="ghost danger" id="p-delete" title="Delete task" aria-label="Delete task"><span class="icon" data-icon="trash"></span></button>
     <button class="ghost" id="p-wide" title="Full width" aria-label="Full width"><span class="icon" data-icon="expand"></span></button>
     <button class="ghost" id="p-close" title="Close (Esc)" aria-label="Close"><span class="icon" data-icon="close"></span></button>
@@ -788,6 +793,12 @@ html:not(.ready) aside { visibility: hidden; }
       <button class="btn primary" type="submit" id="ask-ok">OK</button>
     </div>
   </form>
+</div>
+<div class="search-dialog" id="repo-dialog" hidden>
+  <div class="search-window" role="dialog" aria-labelledby="repo-title">
+    <label class="search-field"><span class="icon" data-icon="folder"></span><span style="flex:1; min-width:0"><input id="repo-filter" type="search" autocomplete="off" spellcheck="false" aria-labelledby="repo-title"></span></label>
+    <div class="results"><div class="label" id="repo-title"></div><div id="repo-list"></div></div>
+  </div>
 </div>
 <div class="search-dialog" id="search-dialog" hidden>
   <div class="search-window" role="dialog" aria-label="Search tasks">

@@ -133,6 +133,27 @@ impl Home {
         self.dir.join("config.toml")
     }
 
+    /// Remembers where a project's code is on this computer, leaving the rest of the file as it is.
+    pub fn set_folder(&self, project: &str, folder: &Path) -> Result<()> {
+        let path = self.config_path();
+        let mut text = fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        let parse = |text: &str| {
+            text.parse::<toml_edit::DocumentMut>().with_context(|| format!("{} is not valid", path.display()))
+        };
+        if !parse(&text)?.contains_key("folders") {
+            // Last in the file: a setting the user uncomments below a table would land in it.
+            text = format!("{}\n\n[folders]\n", text.trim_end());
+        }
+        let mut config = parse(&text)?;
+        let folders = &mut config["folders"];
+        let folders = folders.as_table_like_mut().context("folders in config.toml is not a table")?;
+        folders.insert(project, toml_edit::value(folder.to_string_lossy().as_ref()));
+        // Whole or not at all: the board can't start with half a config.
+        let new = path.with_extension("toml.new");
+        fs::write(&new, config.to_string()).with_context(|| format!("cannot write {}", new.display()))?;
+        fs::rename(&new, &path).with_context(|| format!("cannot write {}", path.display()))
+    }
+
     /// Read again each time, so a folder set while the board runs counts at once.
     pub fn folders(&self) -> Result<BTreeMap<String, PathBuf>> {
         let path = self.config_path();

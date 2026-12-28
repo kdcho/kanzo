@@ -2,8 +2,10 @@
 //! project's folder, told which task to take. Only a click starts one, and the user sees and
 //! steers it like any session they start themselves.
 
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -104,6 +106,81 @@ fn expand(folder: &Path) -> PathBuf {
     }
 }
 
+/// What the board needs to offer the button: the agents, and the folders already chosen.
+#[derive(Serialize)]
+pub struct Offer {
+    agents: &'static [Agent],
+    folders: BTreeMap<String, PathBuf>,
+}
+
+pub fn offer(home: &Home) -> Result<Offer, String> {
+    Ok(Offer { agents: available(), folders: home.folders().map_err(|e| format!("{e:#}"))? })
+}
+
+/// Remembers the folder the user chose for a project. Quotes come with a path that Explorer copied.
+pub fn choose(home: &Home, project: &str, folder: &str) -> Result<PathBuf, String> {
+    project_of(&format!("{project}#1")).map_err(|_| format!("{project:?} is not a project"))?;
+    let folder = expand(Path::new(folder.trim().trim_matches('"')));
+    if !folder.is_absolute() || !folder.is_dir() {
+        return Err(format!("{} is not a folder on this computer", folder.display()));
+    }
+    home.set_folder(project, &folder).map_err(|e| format!("{e:#}"))?;
+    Ok(folder)
+}
+
+/// Folders that hold no code of the user's, or that macOS asks for permission to look into.
+const SKIP: [&str; 13] = [
+    "AppData",
+    "Library",
+    "node_modules",
+    "target",
+    "vendor",
+    "go",
+    "Applications",
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Movies",
+    "Music",
+    "Pictures",
+];
+
+/// Looking around stops here, on a computer with very many folders. The user can still type a path.
+const LOOK_FOR: Duration = Duration::from_secs(3);
+
+/// The git repos beside the folders already chosen, and those up to `depth` folders under `root`.
+fn repos_under(root: Option<PathBuf>, chosen: &BTreeMap<String, PathBuf>, depth: usize) -> BTreeSet<PathBuf> {
+    let started = Instant::now();
+    let beside = chosen.values().filter_map(|f| Some((expand(f).parent()?.to_path_buf(), 1)));
+    let mut look: VecDeque<(PathBuf, usize)> = beside.chain(root.map(|r| (r, depth))).collect();
+    let mut found = BTreeSet::new();
+    while let Some((dir, depth)) = look.pop_front() {
+        if started.elapsed() > LOOK_FOR {
+            break;
+        }
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // A link's type is not a folder, so none can lead in circles.
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) || name.starts_with('.') || SKIP.contains(&&*name) {
+                continue;
+            }
+            let path = entry.path();
+            if path.join(".git").exists() {
+                found.insert(path);
+            } else if depth > 1 {
+                look.push_back((path, depth - 1));
+            }
+        }
+    }
+    found
+}
+
+pub fn repos(home: &Home) -> Result<BTreeSet<PathBuf>, String> {
+    let chosen = home.folders().map_err(|e| format!("{e:#}"))?;
+    Ok(repos_under(dirs::home_dir(), &chosen, 4))
+}
+
 pub fn hand(home: &Home, agent: Agent, key: &str) -> Result<(), String> {
     let project = project_of(key)?;
     if !available().contains(&agent) {
@@ -113,7 +190,7 @@ pub fn hand(home: &Home, agent: Agent, key: &str) -> Result<(), String> {
     let folder = folders
         .get(project)
         .map(|f| expand(f))
-        .ok_or_else(|| format!("set the folder of {project} under [folders] in {}", home.config_path().display()))?;
+        .ok_or_else(|| format!("choose the repo of {project} on this computer first"))?;
     if !folder.is_absolute() || !folder.is_dir() {
         return Err(format!("{} is not a folder on this computer", folder.display()));
     }
@@ -198,19 +275,48 @@ mod tests {
     }
 
     #[test]
-    fn a_project_without_a_folder_says_where_to_set_it() {
+    fn choosing_a_repo_is_remembered_and_keeps_the_rest_of_the_config() {
         let dir = tempfile::tempdir().unwrap();
-        let home = Home::open(dir.path().to_path_buf()).unwrap();
+        let home = Home::open(dir.path().join("kanzo")).unwrap();
         if !available().is_empty() {
-            let hint = hand(&home, Agent::Claude, "api#1").unwrap_err();
-            assert!(hint.contains("[folders]") && hint.contains("config.toml"), "{hint}");
-            // Read at each click, so setting one needs no restart.
-            let mut text = std::fs::read_to_string(home.config_path()).unwrap();
-            text.push_str("\n[folders]\napi = 'C:\\no\\such folder'\n");
-            std::fs::write(home.config_path(), text).unwrap();
-            assert!(hand(&home, Agent::Claude, "api#1").unwrap_err().contains("not a folder"));
-        } else {
-            assert!(hand(&home, Agent::Claude, "api#1").unwrap_err().contains("Windows"));
+            assert!(hand(&home, Agent::Claude, "api#1").unwrap_err().contains("choose the repo of api"));
         }
+        let before = std::fs::read_to_string(home.config_path()).unwrap();
+        let repo = dir.path().join("my 'api'");
+        std::fs::create_dir(&repo).unwrap();
+
+        assert!(choose(&home, "api", "no/such").unwrap_err().contains("not a folder"));
+        assert!(choose(&home, "a b", repo.to_str().unwrap()).is_err());
+        assert_eq!(std::fs::read_to_string(home.config_path()).unwrap(), before, "refused, so not written");
+
+        choose(&home, "api", &format!("\"{}\"", repo.display())).unwrap();
+        choose(&home, "web", dir.path().to_str().unwrap()).unwrap();
+        choose(&home, "web", repo.to_str().unwrap()).unwrap();
+        let after = std::fs::read_to_string(home.config_path()).unwrap();
+        assert!(after.starts_with(before.trim_end()), "{after}");
+        let folders = Home::open(home.dir.clone()).unwrap().config.folders;
+        assert_eq!(folders, BTreeMap::from([("api".into(), repo.clone()), ("web".into(), repo)]));
+    }
+
+    #[test]
+    fn finds_the_git_repos_around() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |p: &str| std::fs::create_dir_all(dir.path().join(p)).unwrap();
+        for p in [
+            "home/code/api/.git",
+            "home/code/api/sub/.git",
+            "home/a/b/c/d/deep/.git",
+            "home/node_modules/x/.git",
+            "home/.hidden/y/.git",
+            "home/plain",
+            "other/web/.git",
+            "other/app/.git",
+        ] {
+            make(p);
+        }
+        let chosen = BTreeMap::from([("web".to_string(), dir.path().join("other/web"))]);
+        let found = repos_under(Some(dir.path().join("home")), &chosen, 4);
+        let names: Vec<_> = found.iter().map(|p| p.file_name().unwrap().to_str().unwrap()).collect();
+        assert_eq!(names, ["api", "app", "web"]);
     }
 }
