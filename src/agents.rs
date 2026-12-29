@@ -272,13 +272,41 @@ pub fn offer_with_models(home: &Home, gemini_live: Option<Vec<ModelOption>>) -> 
     Ok(Offer { agents: available(), folders: home.folders().map_err(said)?, auto, defaults, models })
 }
 
-/// Remembers the folder the user chose for a project. Quotes come with a path that Explorer copied.
-pub fn choose(home: &Home, project: &str, folder: &str) -> Result<PathBuf, String> {
-    project_of(&format!("{project}#1")).map_err(|_| format!("{project:?} is not a project"))?;
+/// A folder as the user typed it. Quotes come with a path that Explorer copied.
+fn folder_here(folder: &str) -> Result<PathBuf, String> {
     let folder = expand(Path::new(folder.trim().trim_matches('"')));
     if !folder.is_absolute() || !folder.is_dir() {
         return Err(format!("{} is not a folder on this computer", folder.display()));
     }
+    Ok(folder)
+}
+
+/// A folder the user may choose, before there is a project to remember it for.
+#[derive(Serialize)]
+pub struct Look {
+    folder: PathBuf,
+    /// The repo of its git remote, as owner/repo.
+    repo: Option<String>,
+    /// What to link: the repo with its host, but never the user or token a remote can hold,
+    /// as the board may be on another computer.
+    link: Option<String>,
+}
+
+pub fn look(folder: &str) -> Result<Look, String> {
+    let folder = folder_here(folder)?;
+    let (repos, remotes) = crate::mcp::git_repos(&folder);
+    let repo = repos.into_iter().next();
+    let link = repo.as_ref().map(|repo| match remotes.first().and_then(|url| crate::store::origin_from_url(url)) {
+        Some(host) => format!("{host}/{repo}"),
+        None => repo.clone(),
+    });
+    Ok(Look { folder, repo, link })
+}
+
+/// Remembers the folder the user chose for a project.
+pub fn choose(home: &Home, project: &str, folder: &str) -> Result<PathBuf, String> {
+    project_of(&format!("{project}#1")).map_err(|_| format!("{project:?} is not a project"))?;
+    let folder = folder_here(folder)?;
     home.set_folder(project, &folder).map_err(|e| format!("{e:#}"))?;
     Ok(folder)
 }
@@ -496,6 +524,29 @@ mod tests {
         }
         assert_eq!(home.folders().unwrap(), folders, "the switch is no folder");
         assert!(!Home::open(home.dir.clone()).unwrap().config.auto_mode);
+    }
+
+    #[test]
+    fn a_folder_tells_its_repo_but_not_the_token_in_its_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            assert!(Command::new("git").arg("-C").arg(dir.path()).args(args).status().unwrap().success());
+        };
+        let path = dir.path().to_str().unwrap();
+        assert!(look("no/such").is_err_and(|e| e.contains("not a folder")));
+        git(&["init", "--quiet"]);
+        let bare = look(&format!("\"{path}\"")).unwrap();
+        assert_eq!((bare.folder.as_path(), bare.repo, bare.link), (dir.path(), None, None));
+
+        git(&["remote", "add", "fork", "git@github.com:me/api.git"]);
+        git(&["remote", "add", "origin", "https://me:s3cret@gitlab.com/Acme/API.git"]);
+        let found = look(path).unwrap();
+        assert_eq!(found.repo.as_deref(), Some("acme/api"));
+        assert_eq!(found.link.as_deref(), Some("https://gitlab.com/acme/api"));
+
+        // An SSH alias has no website to name.
+        git(&["remote", "set-url", "origin", "github-work:acme/api"]);
+        assert_eq!(look(path).unwrap().link.as_deref(), Some("acme/api"));
     }
 
     #[test]

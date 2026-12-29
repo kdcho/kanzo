@@ -1,3 +1,11 @@
+## 0.4.3+refinement.24
+
+Choosing a workfolder in **New project** also links the repo of its git remote, so there's no repo to type. The repo box shows only without a workfolder, or when its repo can't be linked: it has no remote, or another project has it. A path that isn't a folder is refused right when you pick it.
+
+## 0.4.3+refinement.23
+
+**New project** can also set the project's workfolder on this computer: pick one of your git repos, or paste a folder's path. Leave it empty and Kanzo asks when an agent first needs it, as before.
+
 ## 0.4.3+refinement.22
 
 **Mark done** no longer says that merged work isn't merged, or that the remote can't be reached, after a branch like `dev` was deleted there.

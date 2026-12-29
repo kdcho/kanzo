@@ -1503,7 +1503,29 @@ window.addEventListener("pagehide", () => {
   if (fresh) fetch(`${base()}/api/tasks/${fresh}`, { method: "DELETE", keepalive: true });
 });
 
+// The folder chosen for the project being created, saved once the project exists, and the
+// repo of its git remote. Only without one is there a repo to type.
+let newProjectFolder = "", newProjectLink = null;
+
+function setNewProjectFolder(folder, repo = null, link = null) {
+  const owner = repo && projectsOf(state.on).find((p) => p.repos.includes(repo));
+  newProjectFolder = folder;
+  newProjectLink = owner ? null : link;
+  $("#new-project [name=repo]").hidden = !!newProjectLink;
+  $("#new-project-repo-note").hidden = !repo;
+  $("#new-project-repo-note").textContent = !repo ? ""
+    : owner ? tr("{0} is already linked to {1}, so it won't be linked to this project.", repo, owner.slug)
+    : tr("Links the repo {0}, from the folder's git remote.", repo);
+  $("#new-project-folder").classList.toggle("chosen", !!folder);
+  $("#new-project-folder .text").textContent = folder || tr("Workfolder on this computer (optional)");
+  $("#new-project-folder-pick").title = folder;
+  $("#new-project-folder-clear").hidden = !folder;
+}
+
 function showNewProject() {
+  setNewProjectFolder("");
+  // Only for the board whose projects agents here work on.
+  $("#new-project-folder").hidden = !agents.length || state.on !== (state.joined ? "shared" : "local");
   $("#project-dialog").hidden = false;
   $("#new-project [name=slug]").focus();
 }
@@ -1552,13 +1574,23 @@ $("#filter").addEventListener("keydown", (e) => {
 });
 $("#new-project-toggle").addEventListener("click", showNewProject);
 $("#new-project-cancel").addEventListener("click", hideNewProject);
+$("#new-project-folder-pick").addEventListener("click", () => {
+  const slug = $("#new-project [name=slug]").value.trim();
+  chooseRepo(slug, { title: tr("Workfolder for the new project"), current: newProjectFolder, onPick: async (folder) => {
+    const found = await api("POST", "/agents/repo", { folder }, "local");
+    return () => setNewProjectFolder(found.folder, found.repo, found.link);
+  } });
+});
+$("#new-project-folder-clear").addEventListener("click", () => { setNewProjectFolder(""); $("#new-project-folder-pick").focus(); });
 $("#new-project").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const f = new FormData(e.target);
+  const f = new FormData(e.target), folder = newProjectFolder;
   try {
-    const p = await api("POST", "/projects", { slug: f.get("slug"), name: f.get("name"), repo: f.get("repo") || null });
+    const p = await api("POST", "/projects", { slug: f.get("slug"), name: f.get("name"), repo: newProjectLink || f.get("repo") || null });
     hideNewProject();
     setProject(p.slug);
+    // The project is there now: a folder that can't be used is chosen again, not a reason to fail.
+    if (folder && !await saveFolder(p.slug, folder)) chooseRepo(p.slug);
   } catch (err) { toast(err.message); }
 });
 
@@ -1835,7 +1867,7 @@ function renderSettingsFolders() {
     const mapped = folders[p.slug];
     return el("div", { class: "setting" },
       el("span", { class: "text" }, p.name, el("span", { class: "mono" }, mapped || tr("No workfolder chosen"))),
-      el("button", { type: "button", class: "btn", onclick: () => chooseRepo(p.slug, () => renderSettingsFolders()) },
+      el("button", { type: "button", class: "btn", onclick: () => chooseRepo(p.slug, { then: () => renderSettingsFolders() }) },
         mapped ? tr("Change…") : tr("Choose…")));
   }));
 }
@@ -1991,7 +2023,7 @@ function handleChatStreamEvent(ev) {
 async function startProjectChat(project, board = state.on) {
   const shared = board === "shared";
   if (!folders[project]) {
-    return chooseRepo(project, () => startProjectChat(project, board));
+    return chooseRepo(project, { then: () => startProjectChat(project, board) });
   }
   const preferredAgent = agents.includes("gemini") ? "gemini" : agents[0];
   try {
@@ -2743,7 +2775,7 @@ function runLine(r) {
 
 async function startRun(agent, task, why, fresh = false, openView = false) {
   const project = task.split("#")[0];
-  if (!folders[project]) return chooseRepo(project, () => startRun(agent, task, why, fresh, openView));
+  if (!folders[project]) return chooseRepo(project, { then: () => startRun(agent, task, why, fresh, openView) });
   try {
     const detail = await api("POST", "/agents/runs", { agent, task, why, new: fresh, shared: state.on === "shared" }, "local");
     await loadChatsList();
@@ -2825,7 +2857,7 @@ async function handTo(agent, task, status, fresh = false, terminal = false) {
     return startRun(agent, task, status === "refinement" ? "refine" : "work", fresh, true);
   }
   const project = task.split("#")[0], shared = state.on === "shared";
-  if (!folders[project]) return chooseRepo(project, () => handTo(agent, task, status, fresh, terminal));
+  if (!folders[project]) return chooseRepo(project, { then: () => handTo(agent, task, status, fresh, terminal) });
   try {
     await api("POST", "/agents", { agent, task, shared, new: fresh }, "local");
     toast(tr("{0} opens in a terminal with {1}", AGENT_NAMES[agent] || agent, task));
@@ -2833,12 +2865,14 @@ async function handTo(agent, task, status, fresh = false, terminal = false) {
   loadRuns();
 }
 
-// Which folder on this computer a project's agents open in. `then` runs once one is chosen.
+// Which folder on this computer a project's agents open in. `then` runs once one is chosen. A
+// project still being created has nowhere to save it yet, so `onPick` checks
+// the folder instead, and returns what to do with it once the picker is closed.
 let repoChoice = null;
 
-async function chooseRepo(project, then) {
-  const choice = repoChoice = { project, then, repos: null };
-  $("#repo-title").textContent = tr("Repo for {0} on this computer", project);
+async function chooseRepo(project, { then, onPick, title, current = folders[project] } = {}) {
+  const choice = repoChoice = { project, then, onPick, current, repos: null, back: document.activeElement };
+  $("#repo-title").textContent = title || tr("Repo for {0} on this computer", project);
   $("#repo-filter").placeholder = tr("Filter, or paste a folder's full path");
   $("#repo-filter").value = "";
   renderRepos();
@@ -2863,7 +2897,7 @@ function shownRepos() {
 
 function renderRepos() {
   if (!repoChoice) return;
-  const shown = shownRepos(), current = folders[repoChoice.project];
+  const shown = shownRepos(), { current } = repoChoice;
   $("#repo-list").replaceChildren(...shown.map((p) => el("button", { type: "button", class: "result", onclick: () => pickRepo(p) },
     el("span", { class: "body" }, el("span", { class: "title" }, folderName(p)), el("span", { class: "desc" }, p)),
     p === current ? el("span", { class: "meta" }, icon("check")) : null)));
@@ -2872,20 +2906,35 @@ function renderRepos() {
   }
 }
 
-async function pickRepo(folder) {
-  const { project, then } = repoChoice;
+async function saveFolder(project, folder) {
   try {
     const chosen = await api("PUT", "/agents/repo", { project, folder }, "local");
     folders[project] = chosen.folder;
-  } catch (e) { toast(e.message); return; }
+    return true;
+  } catch (e) { toast(e.message); return false; }
+}
+
+async function pickRepo(folder) {
+  const choice = repoChoice, { project, then, onPick } = choice;
+  if (onPick) {
+    try {
+      const use = await onPick(folder);
+      if (repoChoice === choice) { closeRepos(); use(); }
+    } catch (e) { toast(e.message); }
+    return;
+  }
+  if (!await saveFolder(project, folder)) return;
   closeRepos();
   if (then) then();
   else toast(tr("Agents for {0} open in {1}", project, folderName(folders[project])));
 }
 
 function closeRepos() {
+  const back = repoChoice?.onPick && repoChoice.back;
   repoChoice = null;
   $("#repo-dialog").hidden = true;
+  // Back in the dialog under this one, where Escape and Enter go on working.
+  if (back) back.focus();
 }
 
 $("#repo-filter").addEventListener("input", renderRepos);

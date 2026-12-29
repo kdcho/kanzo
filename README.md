@@ -167,7 +167,7 @@ On Windows and macOS, **Hand to agent**, the terminal icon on a card or the butt
 - **When it's in review,** the chat has three buttons above the message box. **Request changes** moves the task back to `doing` with your next message. **Commit & open PR** asks the agent to commit, push and link the pull request on the task; without a tool to open one, like `gh`, it gives you the link to create it. **Mark done** warns you first about uncommitted changes, or work that isn't merged yet.
 - **Only after refinement:** on a task in refinement it only reads, and Kanzo checks that on the board.
 
-The first time, it asks which of this computer's git repos the project is, or for a folder's path; **Change repo…** in the same menu picks another. Each computer remembers its own, under `[folders]` in `config.toml`. One that joined another board opens agents itself, in its own repos.
+The first time, it asks which of this computer's git repos the project is, or for a folder's path, unless you chose it in **New project**, which also links the repo of the folder's git remote; **Change repo…** in the same menu picks another. Each computer remembers its own, under `[folders]` in `config.toml`. One that joined another board opens agents itself, in its own repos.
 
 Dragging a card to `todo` offers the same: drop it on the agent that last worked on it, on the other one, or on **Move to todo**, which starts nothing. An agent that refined or discussed the task goes on in that chat; the menu also has a new one.
 
