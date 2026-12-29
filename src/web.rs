@@ -266,7 +266,10 @@ fn router(home: Home, guard: Arc<Guard>, shutdown: CancellationToken, push: Arc<
         // Agents run on the computer the user clicks on, whichever board the task is on.
         .route(
             "/api/agents/repo",
-            get(repos_here).put(choose_repo).route_layer(middleware::from_fn_with_state(guard.clone(), this_computer)),
+            get(repos_here)
+                .post(look_at_folder)
+                .put(choose_repo)
+                .route_layer(middleware::from_fn_with_state(guard.clone(), this_computer)),
         )
         .route("/remote/{*path}", any(remote))
         .merge(board)
@@ -1121,6 +1124,17 @@ async fn set_agents(State(home): Shared, Json(s): Json<AgentSettings>) -> Reply 
 async fn repos_here(State(home): Shared) -> Reply {
     let repos = blocking(move || crate::agents::repos(&home)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(repos).into_response())
+}
+
+#[derive(Deserialize)]
+struct Folder {
+    folder: String,
+}
+
+async fn look_at_folder(Json(f): Json<Folder>) -> Reply {
+    let found =
+        blocking(move || crate::agents::look(&f.folder)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(found).into_response())
 }
 
 #[derive(Deserialize)]

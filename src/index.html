@@ -722,6 +722,15 @@ html:not(.can-hand) .hand { display: none; }
 }
 .dialog-window h2 { margin: 0; font-size: 17px; font-weight: 600; }
 .dialog-window p { margin: 0; color: var(--muted); line-height: 1.45; }
+.folder-pick { position: relative; }
+.folder-pick .field {
+  display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 12px; border: 0; border-radius: 12px;
+  background: var(--field); color: var(--faint); text-align: left; cursor: pointer;
+}
+.folder-pick .field:hover, .folder-pick .field:focus-visible { background: var(--hover); }
+.folder-pick .text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-pick.chosen .field { padding-right: 40px; color: var(--text); }
+.folder-pick .ghost { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); width: auto; padding: 4px; color: var(--muted); }
 .dialog-window .row { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
 #ask { width: min(420px, 100%); }
 #ask-text { color: var(--text); white-space: pre-line; }
@@ -1105,6 +1114,11 @@ html:not(.ready) aside { visibility: hidden; }
     <p>The slug starts each task's key, like api#12.</p>
     <input class="field" name="slug" placeholder="Slug, like api" aria-label="Slug" required autocomplete="off" spellcheck="false" pattern="[a-zA-Z0-9][a-zA-Z0-9\-]{0,31}" title="Letters, digits and -, up to 32">
     <input class="field" name="name" placeholder="Name (optional)" aria-label="Name" autocomplete="off">
+    <div class="folder-pick" id="new-project-folder" hidden>
+      <button class="field" type="button" id="new-project-folder-pick"><span class="icon" data-icon="folder"></span><span class="text"></span></button>
+      <button class="ghost" type="button" id="new-project-folder-clear" title="Clear" aria-label="Clear"><span class="icon" data-icon="close"></span></button>
+    </div>
+    <p id="new-project-repo-note" hidden></p>
     <input class="field" name="repo" placeholder="Repo: owner/repo or its URL (optional)" aria-label="Repo" autocomplete="off" spellcheck="false">
     <div class="row">
       <button class="btn" type="button" id="new-project-cancel">Cancel</button>

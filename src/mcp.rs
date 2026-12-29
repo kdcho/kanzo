@@ -220,7 +220,7 @@ fn client_name(context: &RequestContext<RoleServer>) -> Option<String> {
 }
 
 /// The folder's repos, and the remote each came from.
-fn git_repos(dir: &std::path::Path) -> (Vec<String>, Vec<String>) {
+pub fn git_repos(dir: &std::path::Path) -> (Vec<String>, Vec<String>) {
     let Ok(text) = crate::home::output(Command::new("git").arg("-C").arg(dir).args(["remote", "-v"])) else {
         return Default::default();
     };
