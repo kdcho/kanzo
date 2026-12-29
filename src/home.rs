@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::agents::{Agent, AgentMode, AgentPref, ResolvedPref};
 use crate::store::{self, ImagesOf, Store};
 
 pub const DEFAULT_PORT: u16 = 4242;
@@ -33,6 +34,13 @@ mcp_http = true
 # from another computer, so they can't open files or change sharing.
 # hosts = ["board.example.ts.net"]
 
+# Claude Code's auto mode for work that "Hand to agent" starts with no window: a check decides
+# what Claude may run. With false, it asks you about all but edits, tests and builds.
+# auto_mode = true
+
+# The same for Gemini, which can't ask while it works. With false, it edits files and runs nothing.
+# gemini_auto_mode = false
+
 # The editor that file:/// links in tasks open in, as a full path. Without it,
 # macOS uses your default text editor, and other systems can't open them.
 # editor = "/usr/local/bin/cursor"
@@ -49,6 +57,8 @@ kanzo.db-wal
 kanzo.db-shm
 # Local to this machine.
 kanzo.lock
+chats.*
+changes.*
 *.bak
 # macOS metadata (AppleDouble files appear on exFAT drives).
 ._*
@@ -59,6 +69,13 @@ const LOCK_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 })
 
 pub const NO_LOCKS: &str = "This folder doesn't support file locks: don't sync while agents are working.";
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentConfigs {
+    pub claude: Option<AgentPref>,
+    pub gemini: Option<AgentPref>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -68,6 +85,10 @@ pub struct Config {
     #[serde(rename = "statuses")]
     _statuses: Option<toml::Value>,
     pub mcp_http: bool,
+    /// See `Home::auto_mode`.
+    pub auto_mode: bool,
+    pub gemini_auto_mode: bool,
+    pub agents: AgentConfigs,
     pub editor: Option<PathBuf>,
     pub hosts: Vec<String>,
     /// Each project's folder on this computer, for "Hand to agent"; see `Home::folders`.
@@ -81,6 +102,9 @@ impl Default for Config {
             listen: IpAddr::V4(Ipv4Addr::LOCALHOST),
             _statuses: None,
             mcp_http: true,
+            auto_mode: true,
+            gemini_auto_mode: false,
+            agents: AgentConfigs::default(),
             editor: None,
             hosts: Vec::new(),
             folders: BTreeMap::new(),
@@ -148,18 +172,100 @@ impl Home {
         let folders = &mut config["folders"];
         let folders = folders.as_table_like_mut().context("folders in config.toml is not a table")?;
         folders.insert(project, toml_edit::value(folder.to_string_lossy().as_ref()));
-        // Whole or not at all: the board can't start with half a config.
+        self.write_config(&config)
+    }
+
+    /// Whole or not at all: the board can't start with half a config.
+    fn write_config(&self, config: &toml_edit::DocumentMut) -> Result<()> {
+        let path = self.config_path();
         let new = path.with_extension("toml.new");
         fs::write(&new, config.to_string()).with_context(|| format!("cannot write {}", new.display()))?;
         fs::rename(&new, &path).with_context(|| format!("cannot write {}", path.display()))
     }
 
-    /// Read again each time, so a folder set while the board runs counts at once.
-    pub fn folders(&self) -> Result<BTreeMap<String, PathBuf>> {
+    /// Whether an agent works in its auto mode: see config.toml.
+    pub fn set_auto_mode(&self, agent: Agent, on: bool) -> Result<()> {
         let path = self.config_path();
         let text = fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
-        let config: Config = toml::from_str(&text).with_context(|| format!("{} is not valid", path.display()))?;
-        Ok(config.folders)
+        let mut config: toml_edit::DocumentMut =
+            text.parse().with_context(|| format!("{} is not valid", path.display()))?;
+        let name = match agent {
+            Agent::Claude => "auto_mode",
+            Agent::Gemini => "gemini_auto_mode",
+        };
+        config[name] = toml_edit::value(on);
+        if let Some(table) =
+            config.get_mut("agents").and_then(|a| a.get_mut(agent.id())).and_then(|t| t.as_table_like_mut())
+        {
+            table.insert("mode", toml_edit::value(if on { "auto" } else { "accept-edits" }));
+        }
+        self.write_config(&config)
+    }
+
+    pub fn auto_mode(&self, agent: Agent) -> Result<bool> {
+        Ok(self.agent_pref(agent)?.mode == AgentMode::Auto)
+    }
+
+    pub fn agent_pref(&self, agent: Agent) -> Result<ResolvedPref> {
+        let config = self.config_now()?;
+        let (pref, legacy_auto, fallback_model) = match agent {
+            Agent::Claude => (config.agents.claude, config.auto_mode, None),
+            Agent::Gemini => (config.agents.gemini, config.gemini_auto_mode, Some("gemini-4-neon-medium".to_string())),
+        };
+        let fallback_mode = if legacy_auto { AgentMode::Auto } else { AgentMode::AcceptEdits };
+        let mode = pref.as_ref().and_then(|p| p.mode).unwrap_or(fallback_mode);
+        let model = match pref.and_then(|p| p.model) {
+            Some(m) if m.trim().is_empty() => None,
+            Some(m) => Some(m),
+            None => fallback_model,
+        };
+        Ok(ResolvedPref { mode, model })
+    }
+
+    pub fn set_agent_pref(&self, agent: Agent, mode: Option<AgentMode>, model: Option<&str>) -> Result<ResolvedPref> {
+        let path = self.config_path();
+        let text = fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        let mut config: toml_edit::DocumentMut =
+            text.parse().with_context(|| format!("{} is not valid", path.display()))?;
+        if !config.contains_key("agents") {
+            let mut tbl = toml_edit::Table::new();
+            tbl.set_implicit(true);
+            config.insert("agents", toml_edit::Item::Table(tbl));
+        }
+        let agents_tbl = config["agents"].as_table_like_mut().context("agents in config.toml is not a table")?;
+        if !agents_tbl.contains_key(agent.id()) {
+            agents_tbl.insert(agent.id(), toml_edit::Item::Table(toml_edit::Table::new()));
+        }
+        let sub = agents_tbl
+            .get_mut(agent.id())
+            .and_then(|i| i.as_table_like_mut())
+            .context("agent entry in config.toml is not a table")?;
+        if let Some(mode) = mode {
+            sub.insert("mode", toml_edit::value(mode.as_str()));
+        }
+        if let Some(model) = model {
+            sub.insert("model", toml_edit::value(model.trim()));
+        }
+        if let Some(mode) = mode {
+            let legacy = match agent {
+                Agent::Claude => "auto_mode",
+                Agent::Gemini => "gemini_auto_mode",
+            };
+            config[legacy] = toml_edit::value(mode == AgentMode::Auto);
+        }
+        self.write_config(&config)?;
+        self.agent_pref(agent)
+    }
+
+    pub fn folders(&self) -> Result<BTreeMap<String, PathBuf>> {
+        Ok(self.config_now()?.folders)
+    }
+
+    /// Read again each time, so what is set while the board runs counts at once.
+    fn config_now(&self) -> Result<Config> {
+        let path = self.config_path();
+        let text = fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        toml::from_str(&text).with_context(|| format!("{} is not valid", path.display()))
     }
 
     pub fn db_path(&self) -> PathBuf {

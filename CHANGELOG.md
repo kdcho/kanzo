@@ -1,3 +1,43 @@
+## 0.4.3+refinement.22
+
+**Mark done** no longer says that merged work isn't merged, or that the remote can't be reached, after a branch like `dev` was deleted there.
+
+## 0.4.3+refinement.21
+
+Links in the installed app open in your default browser, not in the browser the app runs in.
+
+## 0.4.3+refinement.20
+
+A chat whose task is in review shows the ways on from there, above the message box. **Request changes** moves the task back to `doing` with your next message, and the agent hands it back after. **Commit & open PR** asks the agent to do that and to put the link on the task. **Mark done** warns you first if there are uncommitted changes, or work that isn't merged yet.
+
+## 0.4.3+refinement.19
+
+The newest comment on a task is at the top. The box to write one is above the comments, with the agents at work right under it.
+
+## 0.4.3+refinement.18
+
+Refining a ticket with Gemini no longer activates `/plan` mode or silently rejects directory-listing commands (which cancelled the `agy acp` turn). Gemini now gets the repository's file index upfront for `read_file`, shows live **Allow** / **Deny** cards whenever a command needs approval, keeps ticket titles intact, and offers **Try again** on failed runs.
+
+## 0.4.3+refinement.17
+
+Projects in the sidebar list their ticket and repo chats underneath, named after the ticket. Clicking one opens a full chat view with model and execution mode pickers, live streaming, collapsible tool steps, and **Allow** / **Deny** prompts for both Claude and Gemini (via `agy acp --sandbox`). Default models, modes, and project workfolders live under **Settings → Agents**.
+
+## 0.4.3+refinement.16
+
+Gemini does the work on a task in the task too, with no terminal. It can't ask while it works, so it writes its questions in its comment and goes on when you answer. It only edits files until **Auto mode for Gemini** in Settings lets it run commands.
+
+## 0.4.3+refinement.15
+
+**Auto mode for Gemini** in Settings starts it in its own auto mode when it opens in a terminal. It's off until you turn it on: Gemini then hardly asks, also before it deletes.
+
+## 0.4.3+refinement.14
+
+A second notification about the same task pops up and sounds again, instead of replacing the first one in silence.
+
+## 0.4.3+refinement.13
+
+Claude works in its auto mode when it has no window: an automatic check decides what it may run, so it asks far less. It still asks before it pushes, deletes a folder or discards changes in git. **Auto mode for Claude** in Settings turns it off, for the questions as they were.
+
 ## 0.4.3+refinement.12
 
 Claude reads the images attached to a task without asking. While it refined or answered, it couldn't read them at all. It is also told to edit files directly and to run short commands, so its questions are fewer and easier to read.

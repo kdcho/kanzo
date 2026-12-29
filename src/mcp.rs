@@ -759,6 +759,12 @@ impl ServerHandler for Kanzo {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if request.name == "delete_task" && std::env::var_os("KANZO_NO_DELETE").is_some() {
+            return Ok(reply(Err(
+                "Agents started from Kanzo cannot delete tasks: ask the user to delete it on the board.".into(),
+            ))
+            .into());
+        }
         // Over HTTP, the board itself sends calls on when it joined another.
         if let Some(cwd) = &self.ctx.cwd
             && let Net::Joined(host) = Net::load(&self.ctx.home)

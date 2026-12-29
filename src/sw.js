@@ -40,7 +40,7 @@ async function show() {
   // shows none: if Kanzo couldn't say which task, one that says a task needs you. When it said
   // none, every task was handled before this push arrived, and there's nothing to say.
   if (!answer) {
-    await self.registration.showNotification(A_TASK.en, { icon: "icon.png", tag: "kanzo", data: { where: "" } });
+    await self.registration.showNotification(A_TASK.en, { icon: "icon.png", tag: "kanzo", renotify: true, data: { where: "" } });
     return;
   }
   const words = NEEDS_YOU[answer.lang] || NEEDS_YOU.en;
@@ -48,7 +48,9 @@ async function show() {
     await self.registration.showNotification(words.replace("{0}", `${t.project}#${t.id}`), {
       body: t.title,
       icon: "icon.png",
+      // One per task, but a new one makes itself heard: the browser would replace the last in silence.
       tag: `kanzo-${t.shared ? "@" : ""}${t.id}`,
+      renotify: true,
       // The board's address for the task: @ for the shared board this computer joined.
       data: { where: `${t.shared ? "@" : ""}${t.project}/${t.id}` },
     });

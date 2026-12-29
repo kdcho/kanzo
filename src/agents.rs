@@ -12,11 +12,54 @@ use serde::{Deserialize, Serialize};
 use crate::connect;
 use crate::home::Home;
 
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Agent {
     Claude,
     Gemini,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentMode {
+    Plan,
+    AcceptEdits,
+    #[default]
+    Auto,
+    Default,
+}
+
+impl AgentMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgentMode::Plan => "plan",
+            AgentMode::AcceptEdits => "accept-edits",
+            AgentMode::Auto => "auto",
+            AgentMode::Default => "default",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "plan" => AgentMode::Plan,
+            "accept-edits" | "acceptEdits" => AgentMode::AcceptEdits,
+            "default" | "manual" | "ask" => AgentMode::Default,
+            _ => AgentMode::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelOption {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentPref {
+    pub mode: Option<AgentMode>,
+    pub model: Option<String>,
 }
 
 impl Agent {
@@ -99,7 +142,8 @@ fn approved(key: &str) -> String {
     )
 }
 
-fn session_args(agent: Agent, key: &str, session: Session) -> Vec<String> {
+/// `auto` is for Gemini: in a terminal, Claude starts in the mode the user chose in its own settings.
+fn session_args(agent: Agent, key: &str, session: Session, auto: bool) -> Vec<String> {
     let (resume, first) = match agent {
         Agent::Claude => ("--resume", None),
         Agent::Gemini => ("--conversation", Some("--prompt-interactive")),
@@ -115,7 +159,8 @@ fn session_args(agent: Agent, key: &str, session: Session) -> Vec<String> {
         Session::Look(_) => None,
     };
     let said = said.into_iter().flat_map(|said| first.map(String::from).into_iter().chain([said]));
-    args.into_iter().map(String::from).chain(said).collect()
+    let mode: &[&str] = if auto && agent == Agent::Gemini { &["--mode", "auto"] } else { &[] };
+    mode.iter().copied().chain(args).map(String::from).chain(said).collect()
 }
 
 fn windows_terminal(terminal: &Path, exe: &Path, folder: &Path, key: &str, args: &[String]) -> Command {
@@ -162,12 +207,69 @@ fn expand(folder: &Path) -> PathBuf {
 /// What the board needs to offer the button: the agents, and the folders already chosen.
 #[derive(Serialize)]
 pub struct Offer {
-    agents: &'static [Agent],
-    folders: BTreeMap<String, PathBuf>,
+    pub agents: &'static [Agent],
+    pub folders: BTreeMap<String, PathBuf>,
+    /// Whose auto mode is on (kept for compatibility).
+    pub auto: Vec<Agent>,
+    /// Default mode and model per agent on this computer.
+    pub defaults: BTreeMap<Agent, ResolvedPref>,
+    /// Known models per agent for the picker.
+    pub models: BTreeMap<Agent, Vec<ModelOption>>,
 }
 
-pub fn offer(home: &Home) -> Result<Offer, String> {
-    Ok(Offer { agents: available(), folders: home.folders().map_err(|e| format!("{e:#}"))? })
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedPref {
+    pub mode: AgentMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+pub fn default_models(agent: Agent) -> Vec<ModelOption> {
+    let pair = |id: &str, name: &str| ModelOption { id: id.into(), name: name.into() };
+    match agent {
+        Agent::Claude => vec![
+            pair("", "Claude Default"),
+            pair("claude-opus-5-6", "Claude Opus 5.6"),
+            pair("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+            pair("claude-haiku-4-5", "Claude Haiku 4.5"),
+            pair("opus", "Opus (Latest)"),
+            pair("sonnet", "Sonnet (Latest)"),
+        ],
+        Agent::Gemini => vec![
+            pair("gemini-4-neon-medium", "Gemini Neon (Medium)"),
+            pair("gemini-4-neon-high", "Gemini Neon (High)"),
+            pair("gemini-4-neon-xhigh", "Gemini Neon (XHigh)"),
+            pair("gemini-4-neon-low", "Gemini Neon (Low)"),
+            pair("gemini-4-carbon-medium", "Gemini Carbon (Medium)"),
+            pair("gemini-4-carbon-high", "Gemini Carbon (High)"),
+            pair("gemini-4-carbon-low", "Gemini Carbon (Low)"),
+            pair("gemini-4-hydrogen-medium", "Gemini Hydrogen (Medium)"),
+            pair("gemini-4-hydrogen-high", "Gemini Hydrogen (High)"),
+            pair("gemini-4-hydrogen-low", "Gemini Hydrogen (Low)"),
+            pair("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+            pair("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+        ],
+    }
+}
+
+pub fn offer_with_models(home: &Home, gemini_live: Option<Vec<ModelOption>>) -> Result<Offer, String> {
+    let said = |e| format!("{e:#}");
+    let mut auto = Vec::new();
+    let mut defaults = BTreeMap::new();
+    let mut models = BTreeMap::new();
+    for agent in Agent::ALL {
+        let pref = home.agent_pref(agent).map_err(said)?;
+        if pref.mode == AgentMode::Auto {
+            auto.push(agent);
+        }
+        defaults.insert(agent, pref);
+        let list = match (agent, gemini_live.as_ref()) {
+            (Agent::Gemini, Some(live)) if !live.is_empty() => live.clone(),
+            _ => default_models(agent),
+        };
+        models.insert(agent, list);
+    }
+    Ok(Offer { agents: available(), folders: home.folders().map_err(said)?, auto, defaults, models })
 }
 
 /// Remembers the folder the user chose for a project. Quotes come with a path that Explorer copied.
@@ -249,14 +351,14 @@ pub fn folder_of(home: &Home, key: &str) -> Result<PathBuf, String> {
 }
 
 /// Opens an agent in a terminal on a task.
-pub fn start(agent: Agent, key: &str, session: Session, folder: &Path) -> Result<(), String> {
+pub fn start(agent: Agent, key: &str, session: Session, folder: &Path, auto: bool) -> Result<(), String> {
     project_of(key)?;
     // It can come from the agent's own output, and goes on a command line.
     let (Session::New(id) | Session::Work(id) | Session::Look(id)) = session;
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || id.starts_with('-') {
         return Err(format!("{} has no chat on {key} here", agent.name()));
     }
-    open(agent, folder, key, &session_args(agent, key, session))
+    open(agent, folder, key, &session_args(agent, key, session, auto))
 }
 
 fn open(agent: Agent, folder: &Path, key: &str, args: &[String]) -> Result<(), String> {
@@ -300,7 +402,7 @@ mod tests {
     #[test]
     fn each_agent_opens_in_the_folder_on_the_task() {
         for (agent, option) in [(Agent::Claude, "--name"), (Agent::Gemini, "--prompt-interactive")] {
-            let args = session_args(agent, "api#12", Session::New("s1"));
+            let args = session_args(agent, "api#12", Session::New("s1"), false);
             let cmd =
                 windows_terminal(Path::new("wt"), Path::new("agent.exe"), Path::new("C:/code/my api"), "api#12", &args);
             let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
@@ -315,13 +417,15 @@ mod tests {
     #[test]
     fn a_chat_goes_on_with_the_work_or_as_it_was() {
         for (agent, resume) in [(Agent::Claude, "--resume"), (Agent::Gemini, "--conversation")] {
-            assert_eq!(session_args(agent, "api#12", Session::Look("s1")), [resume, "s1"]);
-            let args = session_args(agent, "api#12", Session::Work("s1"));
+            assert_eq!(session_args(agent, "api#12", Session::Look("s1"), false), [resume, "s1"]);
+            let auto = session_args(agent, "api#12", Session::Work("s1"), true);
+            assert_eq!(auto.starts_with(&["--mode".into(), "auto".into()]), agent == Agent::Gemini, "{auto:?}");
+            let args = session_args(agent, "api#12", Session::Work("s1"), false);
             assert_eq!(args[..2], [resume, "s1"]);
             let said = args.last().unwrap();
             assert!(said.contains("api#12") && !said.contains([';', '"', '\'']), "{said}");
             for bad in ["", "-x", "a b", "a;b"] {
-                assert!(start(agent, "api#12", Session::Work(bad), Path::new(".")).is_err(), "{bad}");
+                assert!(start(agent, "api#12", Session::Work(bad), Path::new("."), false).is_err(), "{bad}");
             }
         }
     }
@@ -335,8 +439,11 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         let run = |agent: Agent| {
             let file = dir.path().join("kanzo.command");
-            std::fs::write(&file, mac_script(agent, &folder, &session_args(agent, "api#12", Session::New("s1"))))
-                .unwrap();
+            std::fs::write(
+                &file,
+                mac_script(agent, &folder, &session_args(agent, "api#12", Session::New("s1"), false)),
+            )
+            .unwrap();
             let path = format!("{}:/usr/bin:/bin", dir.path().display());
             let out = Command::new("/bin/sh").arg(&file).env("PATH", path).output().unwrap();
             assert!(!file.exists());
@@ -379,6 +486,16 @@ mod tests {
         assert!(after.starts_with(before.trim_end()), "{after}");
         let folders = Home::open(home.dir.clone()).unwrap().config.folders;
         assert_eq!(folders, BTreeMap::from([("api".into(), repo.clone()), ("web".into(), repo)]));
+
+        assert!(home.auto_mode(Agent::Claude).unwrap() && !home.auto_mode(Agent::Gemini).unwrap());
+        for on in [false, true, false] {
+            home.set_auto_mode(Agent::Claude, on).unwrap();
+            home.set_auto_mode(Agent::Gemini, !on).unwrap();
+            assert_eq!(home.auto_mode(Agent::Claude).unwrap(), on);
+            assert_eq!(home.auto_mode(Agent::Gemini).unwrap(), !on);
+        }
+        assert_eq!(home.folders().unwrap(), folders, "the switch is no folder");
+        assert!(!Home::open(home.dir.clone()).unwrap().config.auto_mode);
     }
 
     #[test]

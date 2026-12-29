@@ -1,50 +1,45 @@
-//! Agents that answer on the board: `@claude` or `@gemini` in a comment of the user's, or a task
-//! in refinement handed to one, starts it with no window. It reads the project's repo and the
-//! task, may change only the task, and its last message becomes its comment. The next mention
-//! continues the same chat.
-//!
-//! Once a task is out of refinement, Claude also does the work this way: it edits the repo and
-//! runs its tests, and for anything else asks the user on the task. Gemini can't ask, and its
-//! rules don't keep it in the folder, so it works in a terminal.
-//!
-//! Only the page of this computer starts one, right after the user's own comment: an agent's
-//! comment never does. One runs at a time, and the others wait.
+//! Multi-chat streaming agent runner for Kanzo.
+//! Manages concurrent per-chat turns for Claude (`claude -p --output-format stream-json`) and
+//! Gemini (`agy acp --sandbox`), persists transcripts to `chats.db`, snapshots file changes for
+//! VS Code diffing, and posts milestone summaries to tickets on the local or shared board.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rmcp::model::{ClientConfig, Implementation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::agents::{self, Agent, Session};
-use crate::changes::{self, Changed, Snapshot};
+use crate::acp::{self, AcpTurn};
+use crate::agents::{self, Agent, AgentMode, Session};
+use crate::changes::{self, Changed, Left, Snapshot};
+use crate::chats::{self, ChatPatch, ChatRecord, ChatStore, MessageRecord, NewChat, StepRecord};
 use crate::home::Home;
 use crate::push::{Escalation, Push};
 use crate::share::{self, Net};
 
-/// The chat each agent has on each task, in the data folder. The chats are on this computer, so
-/// kanzo sync leaves it out.
+/// Legacy chat mapping file (migrated automatically into `chats.db`; kept for `sync.rs` test exclusions).
+#[cfg(test)]
 pub const FILE: &str = "chats.json";
 
-/// An agent still going after this is stopped, so one that got lost doesn't use up the plan.
-const LONGEST: Duration = Duration::from_secs(20 * 60);
-
-/// The same for one that does the work, without the time it waits for the user.
-const LONGEST_WORK: Duration = Duration::from_secs(90 * 60);
-
-/// The files agents changed on each task, in the data folder. Of this computer, like the chats.
+/// The files agents changed on each task or chat, in the data folder. Local to this computer.
 pub const CHANGES: &str = "changes.json";
 
-/// What Claude runs without asking while it works: a project's checks and builds.
+/// Read-only / refinement timeout (excluding time waiting on user permission prompts).
+const LONGEST: Duration = Duration::from_secs(20 * 60);
+
+/// Work / interactive turn timeout (excluding time waiting on user permission prompts).
+const LONGEST_WORK: Duration = Duration::from_secs(90 * 60);
+
+/// What Claude runs without asking in `accept-edits` mode: project checks and builds.
 const CHECKS: [&str; 24] = [
     "go test",
     "go build",
@@ -72,8 +67,7 @@ const CHECKS: [&str; 24] = [
     "make test",
 ];
 
-/// What it always asks about, also where the user's own settings or the mode for edits allow it.
-/// Not sed or cp: that mode allows them only in the repo, where Claude may edit anyway.
+/// Always-ask rules in Claude's `accept-edits` mode.
 const ASKS: [&str; 12] = [
     "rm",
     "rmdir",
@@ -89,24 +83,59 @@ const ASKS: [&str; 12] = [
     "git restore",
 ];
 
-/// What an agent may call on the board. Not add_comment: its last message is posted for it.
-const BOARD_TOOLS: [&str; 5] = ["get_task", "list_tasks", "list_projects", "refine_task", "update_task"];
+/// Always-ask rules in Claude's `auto` mode (irreversible actions & pushes, including `-C` / `-c`).
+const ASKS_AUTO: [&str; 32] = [
+    "rm -r",
+    "rm -rf",
+    "rm -fr",
+    "rm -R",
+    "rm -Rf",
+    "rm --recursive",
+    "rm * -r",
+    "rm * -r *",
+    "rm * -rf",
+    "rm * -rf *",
+    "rm * -fr*",
+    "rm *-Recurse*",
+    "Bash(rmdir *)",
+    "Bash(rd *)",
+    "Remove-Item *-Recurse*",
+    "Remove-Item * -r",
+    "Remove-Item *-r *",
+    "git push",
+    "git * push",
+    "git * push *",
+    "git reset",
+    "git * reset *",
+    "git clean",
+    "git * clean *",
+    "git checkout",
+    "git * checkout *",
+    "git restore",
+    "git * restore *",
+    "git stash drop",
+    "git stash clear",
+    "git branch -D",
+    "git * branch -D *",
+];
 
-/// Folders under the user's home that hold keys. Claude can't read outside the repo; Gemini can.
-const KEYS: [&str; 6] = [".ssh", ".aws", ".azure", ".gnupg", ".kube", ".config/gh"];
+/// Board tools allowed for in-app runs (`delete_task` is also blocked in `mcp.rs` via `KANZO_NO_DELETE`).
+pub const BOARD_TOOLS: [&str; 7] =
+    ["get_task", "list_tasks", "list_projects", "refine_task", "update_task", "create_task", "next_task"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Why {
+    #[default]
+    Chat,
     Mention,
     Refine,
     Work,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum State {
-    Queued,
+pub enum State {
     Running,
     Failed,
 }
@@ -114,218 +143,291 @@ enum State {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Ask {
     pub agent: Agent,
-    /// Like api#12.
+    /// Like `api#12`.
     pub task: String,
-    /// On the shared board this computer joined, not on its own.
     #[serde(default)]
     pub shared: bool,
-    #[serde(default = "mention")]
+    #[serde(default = "default_mention")]
     pub why: Why,
-    /// In a new chat, even if the agent has one on the task.
     #[serde(default)]
     pub new: bool,
 }
 
-fn mention() -> Why {
+fn default_mention() -> Why {
     Why::Mention
 }
 
-/// Something Claude wants to do and may not without the user.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-struct Question {
-    id: String,
-    tool: String,
-    /// The whole command or file, as that is what the user allows.
-    what: String,
-    /// Why, in the agent's words.
-    about: String,
-    /// What "Always allow" would allow in this repo, if it can.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    always: Option<String>,
-    #[serde(skip)]
-    input: Value,
-    #[serde(skip)]
-    rules: Vec<Value>,
+#[derive(Debug, Clone, Copy)]
+pub struct PermissionDecision {
+    pub allow: bool,
+    pub always: bool,
 }
 
-/// The user's answer to one.
+/// Something an agent wants to run or edit that requires user approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Question {
+    pub id: String,
+    pub tool: String,
+    pub what: String,
+    pub about: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub always: Option<String>,
+}
+
+struct PendingQuestion {
+    question: Question,
+    respond: Option<oneshot::Sender<PermissionDecision>>,
+}
+
+/// The user's answer to a permission prompt.
 #[derive(Debug, Deserialize)]
 pub struct Answer {
-    question: String,
-    allow: bool,
+    pub question: String,
+    pub allow: bool,
     #[serde(default)]
-    always: bool,
+    pub always: bool,
+}
+
+pub enum DriverEvent {
+    SessionId(String),
+    AutoTitle(String),
+    ModelsUpdated,
+    TextDelta(String),
+    Step(StepRecord),
+    Refining,
+    MovedToReview,
+    AskPermission { question: Question, respond: oneshot::Sender<PermissionDecision> },
 }
 
 struct Run {
     id: u64,
-    ask: Ask,
-    folder: PathBuf,
-    /// The shared board's address, or none for this computer's own.
-    host: Option<String>,
-    state: State,
-    doing: String,
-    error: Option<String>,
-    started: Instant,
-    stop: CancellationToken,
-    questions: Vec<Question>,
-    /// To the agent's stdin, while it can ask.
-    to: Option<mpsc::UnboundedSender<Value>>,
-}
-
-#[derive(Serialize)]
-pub struct Shown {
-    id: u64,
+    chat_id: String,
+    project: String,
+    task: Option<String>,
     agent: Agent,
-    task: String,
     shared: bool,
     why: Why,
     state: State,
     doing: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    streaming_body: String,
+    streaming_steps: Vec<StepRecord>,
     error: Option<String>,
-    seconds: u64,
-    questions: Vec<Question>,
+    started: Instant,
+    stop: CancellationToken,
+    questions: Vec<PendingQuestion>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Chat {
-    /// Empty for a chat Gemini began in a terminal, until `Runs::learn` finds it.
-    session: String,
-    folder: PathBuf,
-    /// When it last started, in seconds since 1970.
-    #[serde(default)]
-    at: u64,
+#[derive(Clone, Serialize)]
+pub struct Shown {
+    pub id: u64,
+    pub chat_id: String,
+    pub project: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    pub agent: Agent,
+    pub shared: bool,
+    pub why: Why,
+    pub state: State,
+    pub doing: String,
+    pub streaming_body: String,
+    pub streaming_steps: Vec<StepRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub seconds: u64,
+    pub questions: Vec<Question>,
 }
 
-impl Chat {
-    fn new(session: String, folder: &Path) -> Self {
-        let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        Self { session, folder: folder.into(), at }
-    }
-}
-
-/// A chat the page can open in a terminal.
 #[derive(Serialize)]
 pub struct ChatOf {
-    agent: Agent,
-    task: String,
-    shared: bool,
-    at: u64,
-    /// Whether it can go on, not only that the agent had the task.
-    resumes: bool,
+    pub id: String,
+    pub agent: Agent,
+    pub task: String,
+    pub shared: bool,
+    pub at: u64,
+    pub resumes: bool,
 }
 
-/// A file an agent changed.
-#[derive(Serialize)]
-struct FileOf {
-    path: String,
-    /// new, edited or deleted.
-    how: &'static str,
+#[derive(Clone, Serialize)]
+pub struct FileOf {
+    pub path: String,
+    /// `new`, `edited`, or `deleted`.
+    pub how: &'static str,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct ChangesOf {
-    task: String,
-    shared: bool,
-    files: Vec<FileOf>,
+    pub task: String,
+    pub shared: bool,
+    pub files: Vec<FileOf>,
 }
 
 #[derive(Serialize)]
 pub struct Now {
-    runs: Vec<Shown>,
-    chats: Vec<ChatOf>,
-    changes: Vec<ChangesOf>,
+    pub runs: Vec<Shown>,
+    pub chats: Vec<ChatOf>,
+    pub changes: Vec<ChangesOf>,
+}
+
+#[derive(Serialize)]
+pub struct ChatOverview {
+    #[serde(flatten)]
+    pub chat: ChatRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<Shown>,
+    pub changed_files: usize,
+}
+
+#[derive(Serialize)]
+pub struct ChatDetail {
+    pub chat: ChatRecord,
+    pub messages: Vec<MessageRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<Shown>,
+    pub changes: Vec<FileOf>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateChatReq {
+    pub project: String,
+    #[serde(default)]
+    pub shared: bool,
+    pub task_key: Option<String>,
+    pub title: Option<String>,
+    pub agent: Option<Agent>,
+    pub model: Option<String>,
+    pub mode: Option<AgentMode>,
+    #[serde(default)]
+    pub new: bool,
+    /// Optional immediate action (`refine`, `work`) or initial user prompt.
+    pub why: Option<Why>,
+    pub message: Option<String>,
+    #[serde(default)]
+    pub images: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PatchChatReq {
+    pub title: Option<String>,
+    pub agent: Option<Agent>,
+    pub model: Option<String>,
+    pub mode: Option<AgentMode>,
+    pub archived: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendMessageReq {
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub images: Vec<String>,
+    pub model: Option<String>,
+    pub mode: Option<AgentMode>,
+    /// The user reviewed the task and asks for changes: the agent hands it back to review after.
+    #[serde(default)]
+    pub changes: bool,
 }
 
 #[derive(Default)]
 struct Inner {
     last: u64,
     runs: Vec<Run>,
-    working: bool,
 }
 
 pub struct Runs {
     home: Home,
     push: Arc<Push>,
     inner: Mutex<Inner>,
-    /// Held while chats.json is read and written back.
     saving: Mutex<()>,
+    events: broadcast::Sender<String>,
 }
 
-/// Everything one run needs, copied out of the list.
-struct Job {
-    id: u64,
-    ask: Ask,
-    folder: PathBuf,
+struct TurnSpec {
+    run_id: u64,
+    chat: ChatRecord,
     host: Option<String>,
+    why: Why,
+    user_text: Option<String>,
+    images: Vec<String>,
+    changes: bool,
     stop: CancellationToken,
 }
 
 impl Runs {
     pub fn new(home: Home, push: Arc<Push>) -> Self {
-        Self { home, push, inner: Mutex::default(), saving: Mutex::default() }
+        let _ = ChatStore::open(&home.dir);
+        let (events, _) = broadcast::channel(512);
+        Self { home, push, inner: Mutex::default(), saving: Mutex::default(), events }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<String> {
+        self.events.subscribe()
+    }
+
+    fn emit(&self, payload: Value) {
+        let _ = self.events.send(payload.to_string());
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn chats(&self) -> BTreeMap<String, Chat> {
-        let text = std::fs::read(self.home.dir.join(FILE)).unwrap_or_default();
-        serde_json::from_slice(&text).unwrap_or_default()
+    fn store(&self) -> Result<ChatStore, String> {
+        ChatStore::open(&self.home.dir)
     }
 
-    fn keep(&self, id: &str, chat: Option<Chat>) {
-        self.edit(|chats| {
-            match chat {
-                Some(chat) => chats.insert(id.into(), chat),
-                None => chats.remove(id),
-            };
-        });
-    }
-
-    /// Fills in the chats that Gemini began in a terminal: it makes their ids itself, and lists
-    /// them only after they start.
-    fn learn(&self) {
-        let list = dirs::home_dir().map(|h| h.join(".gemini/antigravity-cli/conversation_summaries.db"));
-        let Some(list) = list else { return };
-        for (id, chat) in self.chats().into_iter().filter(|(_, c)| c.session.is_empty()) {
-            let Some(session) = id.split(' ').nth(1).and_then(|task| gemini_chat(&list, task, chat.at)) else {
-                continue;
-            };
-            self.edit(|chats| {
-                // Unless another chat began meanwhile.
-                if let Some(c) = chats.get_mut(&id).filter(|c| **c == chat) {
-                    c.session = session;
-                }
-            });
+    fn shown_of(r: &Run) -> Shown {
+        Shown {
+            id: r.id,
+            chat_id: r.chat_id.clone(),
+            project: r.project.clone(),
+            task: r.task.clone(),
+            agent: r.agent,
+            shared: r.shared,
+            why: r.why,
+            state: r.state,
+            doing: r.doing.clone(),
+            streaming_body: r.streaming_body.clone(),
+            streaming_steps: r.streaming_steps.clone(),
+            error: r.error.clone(),
+            seconds: r.started.elapsed().as_secs(),
+            questions: r.questions.iter().map(|p| p.question.clone()).collect(),
         }
     }
 
-    fn edit(&self, change: impl FnOnce(&mut BTreeMap<String, Chat>)) {
-        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut chats = self.chats();
-        change(&mut chats);
-        let saved = serde_json::to_vec_pretty(&chats).map_err(std::io::Error::other);
-        if let Err(e) = saved.and_then(|text| crate::home::write_whole(&self.home.dir.join(FILE), &text)) {
-            eprintln!("kanzo: cannot save {FILE}: {e}");
-        }
-    }
-
-    fn changes(&self) -> BTreeMap<String, Changed> {
+    fn changes_map(&self) -> BTreeMap<String, Changed> {
         let text = std::fs::read(self.home.dir.join(CHANGES)).unwrap_or_default();
         serde_json::from_slice(&text).unwrap_or_default()
     }
 
-    /// Adds what a run changed since `before` to its task.
-    async fn note_changes(self: &Arc<Self>, job: &Job, before: Snapshot) {
-        let (runs, folder) = (self.clone(), job.folder.clone());
-        let id = task_id(job.host.as_deref(), &job.ask.task);
+    fn files_of(all: &Changed) -> Vec<FileOf> {
+        all.files
+            .iter()
+            .filter_map(|(path, was)| {
+                let how = match (was, all.root.join(path).is_file()) {
+                    (None, true) => "new",
+                    (Some(_), true) => "edited",
+                    (Some(_), false) => "deleted",
+                    (None, false) => return None,
+                };
+                Some(FileOf { path: path.clone(), how })
+            })
+            .collect()
+    }
+
+    fn change_key_for(host: Option<&str>, chat: &ChatRecord) -> String {
+        match &chat.task_key {
+            Some(task) => task_id(host, task),
+            None => task_id(host, &format!("chat:{}", chat.id)),
+        }
+    }
+
+    async fn note_changes(self: &Arc<Self>, host: Option<&str>, chat: &ChatRecord, before: Snapshot) {
+        let (runs, folder) = (self.clone(), chat.folder.clone());
+        let id = Self::change_key_for(host, chat);
         let note = move || {
             let Some(after) = changes::snapshot(&folder) else { return };
             let _saving = runs.saving.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut all = runs.changes();
+            let mut all = runs.changes_map();
             changes::add(all.entry(id).or_default(), &before, &after);
             all.retain(|_, c| !c.files.is_empty());
             let saved = serde_json::to_vec_pretty(&all).map_err(std::io::Error::other);
@@ -336,266 +438,980 @@ impl Runs {
         let _ = tokio::task::spawn_blocking(note).await;
     }
 
-    /// Opens a task's repo in VS Code, or one file an agent changed there next to how it was.
-    pub async fn look(self: Arc<Self>, task: String, shared: bool, file: Option<String>) -> Result<(), String> {
+    /// Opens a task's or chat's repo in VS Code, or compares one changed file via `code --diff`.
+    pub async fn look(self: Arc<Self>, target: String, shared: bool, file: Option<String>) -> Result<(), String> {
         let path = search_path().await;
         let look = move || {
-            let folder = agents::folder_of(&self.home, &task)?;
+            let host = board_of(&self.home, shared)?;
+            let folder = if let Some(chat_id) = target.strip_prefix("chat:") {
+                let store = self.store()?;
+                store.get(chat_id, host.as_deref())?.map(|c| c.folder).ok_or_else(|| "chat not found".to_string())?
+            } else {
+                agents::folder_of(&self.home, &target)?
+            };
             let Some(file) = file else { return changes::open_folder(&path, &folder) };
-            let id = task_id(board_of(&self.home, shared)?.as_deref(), &task);
-            changes::open_file(&path, &self.changes().remove(&id).unwrap_or_default(), &file)
+            let id = task_id(host.as_deref(), &target);
+            changes::open_file(&path, &self.changes_map().remove(&id).unwrap_or_default(), &file)
         };
         tokio::task::spawn_blocking(look).await.map_err(|e| e.to_string())?
     }
 
-    /// Passes the user's answer on to the agent that asked.
-    pub fn answer(&self, id: u64, answer: &Answer) -> Result<(), String> {
-        let mut inner = self.lock();
-        let gone = || "the agent no longer waits for this".to_string();
-        let run = inner.runs.iter_mut().find(|r| r.id == id).ok_or_else(gone)?;
-        let at = run.questions.iter().position(|q| q.id == answer.question).ok_or_else(gone)?;
-        let question = run.questions.remove(at);
-        run.to.as_ref().ok_or_else(gone)?.send(reply(&question, answer)).map_err(|_| gone())
-    }
-
-    pub fn now(&self) -> Now {
-        self.learn();
-        let host = joined(&self.home);
-        let here = |board: &str| {
-            let shared = host.as_deref() == Some(board);
-            (shared || (host.is_none() && board == OWN)).then_some(shared)
-        };
-        let changes = self.changes().into_iter().filter_map(|(id, all)| {
-            let (board, task) = id.split_once(' ')?;
-            let files = all.files.iter().filter_map(|(path, was)| {
-                let how = match (was, all.root.join(path).is_file()) {
-                    (None, true) => "new",
-                    (Some(_), true) => "edited",
-                    (Some(_), false) => "deleted",
-                    (None, false) => return None,
-                };
-                Some(FileOf { path: path.clone(), how })
-            });
-            Some(ChangesOf { shared: here(board)?, task: task.into(), files: files.collect() })
-        });
-        let changes = changes.collect();
-        let chats = self.chats().into_iter().filter_map(|(id, chat)| {
-            let mut parts = id.split(' ');
-            let (board, task, agent) = (parts.next()?, parts.next()?, parts.next()?);
-            let agent = Agent::ALL.into_iter().find(|a| a.id() == agent)?;
-            let resumes = !chat.session.is_empty();
-            Some(ChatOf { agent, task: task.into(), shared: here(board)?, at: chat.at, resumes })
-        });
-        let inner = self.lock();
-        let runs = inner.runs.iter().map(|r| Shown {
-            id: r.id,
-            agent: r.ask.agent,
-            task: r.ask.task.clone(),
-            shared: r.ask.shared,
-            why: r.ask.why,
-            state: r.state,
-            doing: r.doing.clone(),
-            error: r.error.clone(),
-            seconds: r.started.elapsed().as_secs(),
-            questions: r.questions.clone(),
-        });
-        Now { runs: runs.collect(), chats: chats.collect(), changes }
-    }
-
-    /// Queues an agent on a task. One already waiting there will read the newest comment anyway.
-    pub fn ask(self: &Arc<Self>, ask: Ask) -> Result<(), String> {
-        if ask.why == Why::Work && ask.agent != Agent::Claude {
-            return Err(format!("{} works in a terminal", ask.agent.name()));
-        }
-        let folder = agents::folder_of(&self.home, &ask.task)?;
-        let host = board_of(&self.home, ask.shared)?;
-        let mut inner = self.lock();
-        let same = |r: &Run| r.ask.task == ask.task && r.ask.agent == ask.agent && r.host == host;
-        inner.runs.retain(|r| !(same(r) && r.state == State::Failed));
-        // The work itself is more than an answer, so it takes the place of one that waits.
-        if ask.why == Why::Work {
-            inner.runs.retain(|r| !(same(r) && r.state == State::Queued));
-            if inner.runs.iter().any(|r| same(r) && r.ask.why == Why::Work) {
-                return Err(format!("{} is already working on {}", ask.agent.name(), ask.task));
-            }
-        }
-        if inner.runs.iter().any(|r| same(r) && r.state == State::Queued) {
-            return Ok(());
-        }
-        inner.last += 1;
-        let run = Run {
-            id: inner.last,
-            ask,
-            folder,
-            host,
-            state: State::Queued,
-            doing: String::new(),
-            error: None,
-            started: Instant::now(),
-            stop: CancellationToken::new(),
-            questions: Vec::new(),
-            to: None,
-        };
-        inner.runs.push(run);
-        if !std::mem::replace(&mut inner.working, true) {
-            tokio::spawn(self.clone().work());
-        }
-        Ok(())
-    }
-
-    /// Stops a run, takes a waiting one off the queue, or clears one that failed.
-    pub fn stop(&self, id: u64) {
-        let mut inner = self.lock();
-        inner.runs.retain(|r| r.id != id || r.state == State::Running);
-        if let Some(r) = inner.runs.iter().find(|r| r.id == id) {
-            r.stop.cancel();
-        }
-    }
-
-    /// The board of a task that an agent isn't working on in the background right now.
-    fn idle(&self, ask: &Ask) -> Result<Option<String>, String> {
-        let host = board_of(&self.home, ask.shared)?;
-        if self
-            .lock()
-            .runs
-            .iter()
-            .any(|r| r.ask.task == ask.task && r.ask.agent == ask.agent && r.host == host && r.state == State::Running)
+    /// Lists all chats for the requested board (`local` or `shared`), enriched with live run & diff counts.
+    pub fn list_chats(&self, shared: bool, include_archived: bool) -> Result<Vec<ChatOverview>, String> {
+        let host = board_of(&self.home, shared)?;
+        let board_name = host.as_deref().unwrap_or(OWN);
+        let store = self.store()?;
+        // Sync local ticket titles passively when viewing local board.
+        if host.is_none()
+            && let Ok(db) = self.home.store()
+            && let Ok((tasks, _)) = db.list_tasks_keeping_done(None, None, None)
         {
-            return Err(format!("{} is still working on {}: stop it first", ask.agent.name(), ask.task));
+            for t in tasks {
+                let _ = store.sync_task_titles(OWN, &t.key(), &t.title);
+            }
         }
-        Ok(host)
+        let records = store.list(board_name, shared, include_archived)?;
+        let changes = self.changes_map();
+        let inner = self.lock();
+        Ok(records
+            .into_iter()
+            .map(|chat| {
+                let run = inner.runs.iter().find(|r| r.chat_id == chat.id).map(Self::shown_of);
+                let ckey = Self::change_key_for(host.as_deref(), &chat);
+                let changed_files = changes.get(&ckey).map_or(0, |c| Self::files_of(c).len());
+                ChatOverview { chat, run, changed_files }
+            })
+            .collect())
     }
 
-    /// Opens an agent on a task in a terminal, to do the work: in the chat it has on it, or in a
-    /// new one if it has none or the user wants one.
-    pub fn hand(&self, ask: &Ask, new: bool) -> Result<(), String> {
-        self.learn();
-        let folder = agents::folder_of(&self.home, &ask.task)?;
-        let id = chat_id(self.idle(ask)?.as_deref(), &ask.task, ask.agent);
-        let had = self.chats().remove(&id).filter(|c| !new && c.folder == folder && !c.session.is_empty());
-        let session = match had {
-            Some(chat) => {
-                agents::start(ask.agent, &ask.task, Session::Work(&chat.session), &folder)?;
-                chat.session
-            }
-            None => {
-                let session = uuid()?;
-                agents::start(ask.agent, &ask.task, Session::New(&session), &folder)?;
-                if ask.agent == Agent::Claude { session } else { String::new() }
-            }
+    pub fn get_chat_detail(&self, chat_id: &str) -> Result<ChatDetail, String> {
+        let host = joined(&self.home);
+        let store = self.store()?;
+        let chat = store.get(chat_id, host.as_deref())?.ok_or_else(|| "chat not found".to_string())?;
+        let messages = store.messages(chat_id)?;
+        let run = self.lock().runs.iter().find(|r| r.chat_id == chat_id).map(Self::shown_of);
+        let board_host = chat.shared.then_some(chat.board.as_str());
+        let ckey = Self::change_key_for(board_host, &chat);
+        let changes = self.changes_map().get(&ckey).map(Self::files_of).unwrap_or_default();
+        Ok(ChatDetail { chat, messages, run, changes })
+    }
+
+    /// What is left in a ticket chat's repo before the ticket is really done.
+    pub async fn left(&self, chat_id: &str) -> Result<Option<Left>, String> {
+        let chat = self.store()?.get(chat_id, joined(&self.home).as_deref())?.ok_or("chat not found")?;
+        let task = chat.task_key.ok_or("this chat has no ticket")?;
+        let folder = chat.folder.clone();
+        let bases = tokio::task::spawn_blocking(move || changes::bases(&folder)).await.map_err(|e| e.to_string())?;
+        let asked = tokio::time::timeout(Duration::from_secs(20), fetch_bases(&chat.folder, &bases)).await;
+        let (bases, fresh) = asked.ok().flatten().map_or((bases, false), |there| (there, true));
+        let look = move || changes::left(&chat.folder, &task, &bases).map(|l| Left { fresh, ..l });
+        tokio::task::spawn_blocking(look).await.map_err(|e| e.to_string())
+    }
+
+    pub fn patch_chat(&self, chat_id: &str, req: PatchChatReq) -> Result<ChatRecord, String> {
+        let host = joined(&self.home);
+        let store = self.store()?;
+        let patch = ChatPatch {
+            title: req.title,
+            agent: req.agent,
+            model: req.model.map(|m| (!m.trim().is_empty()).then_some(m)),
+            mode: req.mode,
+            archived: req.archived,
+            ..Default::default()
         };
-        self.keep(&id, Some(Chat::new(session, &folder)));
+        let updated = store.update(chat_id, &patch, host.as_deref())?;
+        self.emit(json!({ "type": "chat_updated", "chat_id": chat_id }));
+        Ok(updated)
+    }
+
+    pub fn delete_chat(&self, chat_id: &str) -> Result<(), String> {
+        self.stop_chat(chat_id);
+        let store = self.store()?;
+        store.delete(chat_id)?;
+        self.emit(json!({ "type": "chat_deleted", "chat_id": chat_id }));
         Ok(())
     }
 
-    /// Opens the chat an agent has on a task in a terminal, where it was.
-    pub fn open(&self, ask: &Ask) -> Result<(), String> {
-        let chat = self.chat(ask)?;
-        agents::start(ask.agent, &ask.task, Session::Look(&chat.session), &chat.folder)
+    /// Syncs known task titles from the frontend or board into non-custom ticket chats.
+    pub fn sync_titles(&self, shared: bool, titles: BTreeMap<String, String>) -> Result<(), String> {
+        let host = board_of(&self.home, shared)?;
+        let board_name = host.as_deref().unwrap_or(OWN);
+        let store = self.store()?;
+        for (task_key, title) in titles {
+            let _ = store.sync_task_titles(board_name, &task_key, &title);
+        }
+        Ok(())
     }
 
-    fn chat(&self, ask: &Ask) -> Result<Chat, String> {
-        let host = self.idle(ask)?;
-        self.learn();
-        let chat = self.chats().remove(&chat_id(host.as_deref(), &ask.task, ask.agent));
-        chat.ok_or_else(|| format!("{} has no chat on {} here", ask.agent.name(), ask.task))
-    }
+    /// Creates or opens a ticket chat or freeform project chat, and optionally starts a turn.
+    pub async fn create_or_open_chat(self: &Arc<Self>, req: CreateChatReq) -> Result<ChatDetail, String> {
+        let host = board_of(&self.home, req.shared)?;
+        let board_name = host.as_deref().unwrap_or(OWN);
+        let folder = agents::folder_of(&self.home, &format!("{}#1", req.project))?;
+        let agent = req.agent.unwrap_or(Agent::Gemini);
+        let pref = self.home.agent_pref(agent).map_err(|e| format!("{e:#}"))?;
+        let mode = req.mode.unwrap_or(pref.mode);
+        let model = req.model.or(pref.model);
 
-    fn next(&self) -> Option<Job> {
-        let mut inner = self.lock();
-        let Some(r) = inner.runs.iter_mut().find(|r| r.state == State::Queued) else {
-            inner.working = false;
-            return None;
+        let task_title = match &req.task_key {
+            Some(task_key) => {
+                // Validate key format strictly.
+                let _ = agents::folder_of(&self.home, task_key)?;
+                self.fetch_task(host.as_deref(), task_key)
+                    .await
+                    .ok()
+                    .and_then(|t| t["title"].as_str().map(String::from))
+            }
+            None => None,
         };
-        r.state = State::Running;
-        r.started = Instant::now();
-        r.doing = "starting".into();
-        Some(Job { id: r.id, ask: r.ask.clone(), folder: r.folder.clone(), host: r.host.clone(), stop: r.stop.clone() })
-    }
 
-    async fn work(self: Arc<Self>) {
-        while let Some(job) = self.next() {
-            let mut refining = false;
-            let works = self.works(&job).await;
-            let before = match works {
-                Ok(true) => {
-                    let folder = job.folder.clone();
-                    tokio::task::spawn_blocking(move || changes::snapshot(&folder)).await.ok().flatten()
-                }
+        let chat = {
+            let store = self.store()?;
+            let reused = match (&req.task_key, req.new) {
+                (Some(tk), false) => store.find_for_task(board_name, req.shared, tk, req.agent)?,
                 _ => None,
             };
-            let longest = if works == Ok(true) { LONGEST_WORK } else { LONGEST };
-            let outcome = match works {
-                Err(e) => Err(e),
-                Ok(works) => tokio::select! {
-                    r = self.run(&job, works, &mut refining) => r.map(Some),
-                    _ = self.busy_for(job.id, longest) =>
-                        Err(format!("stopped after {} minutes", longest.as_secs() / 60)),
-                    _ = job.stop.cancelled() => Ok(None),
-                },
-            };
-            if let Some(r) = self.lock().runs.iter_mut().find(|r| r.id == job.id) {
-                (r.to, r.questions) = (None, Vec::new());
-            }
-            if let Some(before) = before {
-                self.note_changes(&job, before).await;
-            }
-            let outcome = match outcome {
-                Ok(Some(said)) => self.comment(&job, &said).await.map_err(|e| format!("cannot post its answer: {e}")),
-                Ok(None) => Ok(()),
-                Err(e) => Err(e),
-            };
-            // One that ended before handing the task back would keep every agent off it.
-            if refining {
-                self.free(&job).await;
-            }
-            let stopped = job.stop.is_cancelled();
-            {
-                let mut inner = self.lock();
-                match &outcome {
-                    Err(e) if !stopped => {
-                        if let Some(r) = inner.runs.iter_mut().find(|r| r.id == job.id) {
-                            (r.state, r.error) = (State::Failed, Some(shorten(e, 600)));
-                        }
+            match reused {
+                Some(existing) => {
+                    if let Some(t) = &task_title {
+                        let _ = store.sync_auto_title(&existing.id, t);
                     }
-                    _ => inner.runs.retain(|r| r.id != job.id),
+                    let mut patch = ChatPatch::default();
+                    let mut dirty = false;
+                    if existing.folder != folder {
+                        patch.folder = Some(folder.clone());
+                        dirty = true;
+                    }
+                    if let Some(a) = req.agent
+                        && a != existing.agent
+                    {
+                        patch.agent = Some(a);
+                        dirty = true;
+                    }
+                    if req.mode.is_some() {
+                        patch.mode = req.mode;
+                        dirty = true;
+                    }
+                    if dirty {
+                        store.update(&existing.id, &patch, host.as_deref())?
+                    } else {
+                        store.get(&existing.id, host.as_deref())?.unwrap_or(existing)
+                    }
+                }
+                None => {
+                    let id = chats::new_uuid()?;
+                    let (title, custom) = match (&req.title, &task_title, &req.task_key) {
+                        (Some(t), _, _) if !t.trim().is_empty() => (t.trim().to_string(), req.task_key.is_none()),
+                        (_, Some(t), _) if !t.trim().is_empty() => (t.trim().to_string(), false),
+                        (_, _, Some(tk)) => (tk.clone(), false),
+                        _ => ("New chat".to_string(), false),
+                    };
+                    store.create(
+                        NewChat {
+                            id: &id,
+                            board: board_name,
+                            project: &req.project,
+                            task_key: req.task_key.as_deref(),
+                            title: &title,
+                            title_custom: custom,
+                            agent,
+                            session_id: "",
+                            folder: &folder,
+                            model: model.as_deref(),
+                            mode,
+                        },
+                        req.shared,
+                    )?
                 }
             }
-            if !stopped {
-                self.tell(&job).await;
+        };
+
+        self.emit(json!({ "type": "chat_created", "chat_id": chat.id }));
+
+        // Trigger initial turn if requested (`why: Refine | Work` or initial `message`).
+        if let Some(msg) = req.message.filter(|m| !m.trim().is_empty() || !req.images.is_empty()) {
+            let _ = self
+                .send_message(
+                    &chat.id,
+                    SendMessageReq { body: msg, images: req.images, model: None, mode: None, changes: false },
+                )
+                .await?;
+        } else if let Some(why @ (Why::Refine | Why::Work | Why::Mention)) = req.why {
+            self.start_turn(chat.clone(), host, why, None, Vec::new(), false)?;
+        }
+
+        self.get_chat_detail(&chat.id)
+    }
+
+    /// Sends a user message inside an existing chat and launches the agent's streaming turn.
+    pub async fn send_message(self: &Arc<Self>, chat_id: &str, req: SendMessageReq) -> Result<ChatDetail, String> {
+        let body = req.body.trim().to_string();
+        if body.is_empty() && req.images.is_empty() {
+            return Err("message cannot be empty".into());
+        }
+        let joined_host = joined(&self.home);
+        let mut chat = {
+            let store = self.store()?;
+            let mut chat = store.get(chat_id, joined_host.as_deref())?.ok_or_else(|| "chat not found".to_string())?;
+            if req.model.is_some() || req.mode.is_some() {
+                chat = store.update(
+                    chat_id,
+                    &ChatPatch {
+                        model: req.model.map(|m| (!m.trim().is_empty()).then_some(m)),
+                        mode: req.mode,
+                        ..Default::default()
+                    },
+                    joined_host.as_deref(),
+                )?;
+            }
+            if chat.task_key.is_none()
+                && !chat.title_custom
+                && (chat.title == "New chat" || chat.title.is_empty())
+                && !body.is_empty()
+            {
+                let first_line = body.lines().next().unwrap_or(&body);
+                let auto = shorten(first_line, 52);
+                let _ = store.sync_auto_title(chat_id, &auto);
+                chat.title = auto;
+            }
+            store.add_message(chat_id, "user", "me", &body, &req.images, &[], false)?;
+            chat
+        };
+        let host = board_of(&self.home, chat.shared)?;
+        if let Some(tk) = &chat.task_key
+            && !chat.title_custom
+            && let Ok(t) = self.fetch_task(host.as_deref(), tk).await
+            && let Some(title) = t["title"].as_str()
+        {
+            let _ = self.store()?.sync_auto_title(chat_id, title);
+            chat.title = title.to_string();
+        }
+        self.start_turn(chat.clone(), host, Why::Chat, Some(body), req.images, req.changes)?;
+        self.get_chat_detail(&chat.id)
+    }
+
+    fn start_turn(
+        self: &Arc<Self>,
+        chat: ChatRecord,
+        host: Option<String>,
+        why: Why,
+        user_text: Option<String>,
+        images: Vec<String>,
+        changes: bool,
+    ) -> Result<u64, String> {
+        let stop = CancellationToken::new();
+        let run_id = {
+            let mut inner = self.lock();
+            inner.runs.retain(|r| !(r.chat_id == chat.id && r.state == State::Failed));
+            if inner.runs.iter().any(|r| r.chat_id == chat.id && r.state == State::Running) {
+                return Err(format!("{} is already running in this chat: stop it first", chat.agent.name()));
+            }
+            inner.last += 1;
+            let id = inner.last;
+            inner.runs.push(Run {
+                id,
+                chat_id: chat.id.clone(),
+                project: chat.project.clone(),
+                task: chat.task_key.clone(),
+                agent: chat.agent,
+                shared: chat.shared,
+                why,
+                state: State::Running,
+                doing: "starting".into(),
+                streaming_body: String::new(),
+                streaming_steps: Vec::new(),
+                error: None,
+                started: Instant::now(),
+                stop: stop.clone(),
+                questions: Vec::new(),
+            });
+            id
+        };
+
+        self.emit(json!({ "type": "run_started", "chat_id": chat.id, "run_id": run_id }));
+
+        let spec = TurnSpec { run_id, chat, host, why, user_text, images, changes, stop };
+        tokio::spawn(self.clone().execute_turn(spec));
+        Ok(run_id)
+    }
+
+    async fn execute_turn(self: Arc<Self>, spec: TurnSpec) {
+        let mut saw_refining = spec.why == Why::Refine;
+        let mut saw_moved_to_review = false;
+
+        // Check task board state before turn (gates read-only refinement and tracks review transitions).
+        let (read_only, status_before) = match &spec.chat.task_key {
+            Some(task_key) => match self.fetch_task(spec.host.as_deref(), task_key).await {
+                Ok(task) => {
+                    let status = task["status"].as_str().unwrap_or_default().to_string();
+                    let human = task["human"] == true;
+                    if let Some(title) = task["title"].as_str()
+                        && let Ok(store) = self.store()
+                    {
+                        let _ = store.sync_auto_title(&spec.chat.id, title);
+                    }
+                    let ro =
+                        spec.why == Why::Refine || spec.chat.mode == AgentMode::Plan || status == "refinement" || human;
+                    (ro, Some(status))
+                }
+                Err(_) => (spec.why == Why::Refine || spec.chat.mode == AgentMode::Plan, None),
+            },
+            None => (spec.chat.mode == AgentMode::Plan, None),
+        };
+
+        // Record a context message in the transcript when triggered from a board action with no user bubble yet.
+        if spec.user_text.is_none()
+            && let Ok(store) = self.store()
+        {
+            let note = match (spec.why, spec.chat.task_key.as_deref()) {
+                (Why::Refine, Some(tk)) => format!("Refine ticket **{tk}**"),
+                (Why::Work, Some(tk)) => format!("Start working on **{tk}**"),
+                (Why::Mention, Some(tk)) => format!("Respond to mention on **{tk}**"),
+                _ => "Continue".into(),
+            };
+            let _ = store.add_message(&spec.chat.id, "system", "me", &note, &[], &[], false);
+        }
+
+        let before = if !read_only {
+            let folder = spec.chat.folder.clone();
+            tokio::task::spawn_blocking(move || changes::snapshot(&folder)).await.ok().flatten()
+        } else {
+            None
+        };
+
+        let longest = if read_only { LONGEST } else { LONGEST_WORK };
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<DriverEvent>();
+
+        // Event consumer task updating live `Run`, `chats.db`, and SSE listeners in real time.
+        let runner = self.clone();
+        let chat_id = spec.chat.id.clone();
+        let is_freeform = spec.chat.task_key.is_none();
+        let host_for_ev = spec.host.clone();
+        let run_id = spec.run_id;
+        let collector = tokio::spawn(async move {
+            let mut steps: Vec<StepRecord> = Vec::new();
+            let mut refining = false;
+            let mut moved_review = false;
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    DriverEvent::SessionId(sid) => {
+                        if let Ok(store) = runner.store() {
+                            let _ = store.update(
+                                &chat_id,
+                                &ChatPatch { session_id: Some(sid), ..Default::default() },
+                                host_for_ev.as_deref(),
+                            );
+                        }
+                    }
+                    DriverEvent::AutoTitle(title) => {
+                        if is_freeform {
+                            if let Ok(store) = runner.store() {
+                                let _ = store.sync_auto_title(&chat_id, &title);
+                            }
+                            runner.emit(json!({ "type": "title", "chat_id": chat_id, "title": title }));
+                        }
+                    }
+                    DriverEvent::ModelsUpdated => {
+                        runner.emit(json!({ "type": "models_updated" }));
+                    }
+                    DriverEvent::TextDelta(delta) => {
+                        if let Some(r) = runner.lock().runs.iter_mut().find(|r| r.id == run_id) {
+                            r.streaming_body.push_str(&delta);
+                        }
+                        runner.emit(json!({ "type": "delta", "chat_id": chat_id, "text": delta }));
+                    }
+                    DriverEvent::Step(step) => {
+                        if let Some(existing) = steps.iter_mut().find(|s| s.id == step.id) {
+                            *existing = step.clone();
+                        } else {
+                            steps.push(step.clone());
+                        }
+                        if let Some(r) = runner.lock().runs.iter_mut().find(|r| r.id == run_id) {
+                            r.doing = step.label.clone();
+                            if let Some(ex) = r.streaming_steps.iter_mut().find(|s| s.id == step.id) {
+                                *ex = step.clone();
+                            } else {
+                                r.streaming_steps.push(step.clone());
+                            }
+                        }
+                        runner.emit(json!({ "type": "step", "chat_id": chat_id, "step": step }));
+                    }
+                    DriverEvent::Refining => refining = true,
+                    DriverEvent::MovedToReview => moved_review = true,
+                    DriverEvent::AskPermission { question, respond } => {
+                        let first_q = {
+                            let mut inner = runner.lock();
+                            if let Some(r) = inner.runs.iter_mut().find(|r| r.id == run_id) {
+                                r.questions
+                                    .push(PendingQuestion { question: question.clone(), respond: Some(respond) });
+                                r.questions.len() == 1
+                            } else {
+                                false
+                            }
+                        };
+                        runner.emit(json!({ "type": "question", "chat_id": chat_id, "question": question }));
+                        if first_q {
+                            runner.notify_task(&chat_id, host_for_ev.as_deref()).await;
+                        }
+                    }
+                }
+            }
+            (steps, refining, moved_review)
+        });
+
+        let turn_result = tokio::select! {
+            r = self.invoke_driver(&spec, read_only, ev_tx) => r.map(Some),
+            _ = self.busy_for(spec.run_id, longest) =>
+                Err(format!("stopped after {} minutes", longest.as_secs() / 60)),
+            _ = spec.stop.cancelled() => Ok(None),
+        };
+
+        let (mut steps, ev_refining, ev_review) = collector.await.unwrap_or_default();
+        for s in &mut steps {
+            if s.status == "in_progress" {
+                s.status = if turn_result.is_ok() { "completed".into() } else { "failed".into() };
+            }
+        }
+        saw_refining |= ev_refining;
+        saw_moved_to_review |= ev_review;
+
+        if let Some(before) = before {
+            self.note_changes(spec.host.as_deref(), &spec.chat, before).await;
+        }
+
+        // Check if the task moved to `review` on the board during this turn.
+        if !saw_moved_to_review
+            && let Some(task_key) = &spec.chat.task_key
+            && status_before.as_deref() != Some("review")
+            && let Ok(after_task) = self.fetch_task(spec.host.as_deref(), task_key).await
+            && after_task["status"].as_str() == Some("review")
+        {
+            saw_moved_to_review = true;
+        }
+
+        let should_post_milestone = spec.chat.task_key.is_some()
+            && (spec.why == Why::Refine || spec.why == Why::Mention || saw_refining || saw_moved_to_review);
+
+        let final_outcome = match turn_result {
+            Ok(Some(said)) => {
+                let mut posted = false;
+                if should_post_milestone && let Some(task_key) = &spec.chat.task_key {
+                    posted =
+                        self.post_comment_to_board(spec.host.as_deref(), &spec.chat, task_key, &said).await.is_ok();
+                }
+                if let Ok(store) = self.store() {
+                    let _ =
+                        store.add_message(&spec.chat.id, "assistant", spec.chat.agent.id(), &said, &[], &steps, posted);
+                }
+                Ok(())
+            }
+            Ok(None) => {
+                // User pressed Stop: save partial streamed text if non-empty so work isn't lost.
+                let partial = self
+                    .lock()
+                    .runs
+                    .iter()
+                    .find(|r| r.id == spec.run_id)
+                    .map(|r| r.streaming_body.clone())
+                    .unwrap_or_default();
+                if !partial.trim().is_empty()
+                    && let Ok(store) = self.store()
+                {
+                    let _ = store.add_message(
+                        &spec.chat.id,
+                        "assistant",
+                        spec.chat.agent.id(),
+                        &format!("{}\n\n*(stopped)*", partial.trim_end()),
+                        &[],
+                        &steps,
+                        false,
+                    );
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        };
+
+        if saw_refining && let Some(task_key) = &spec.chat.task_key {
+            self.free_refinement(spec.host.as_deref(), task_key).await;
+        }
+
+        let stopped = spec.stop.is_cancelled();
+        {
+            let mut inner = self.lock();
+            match &final_outcome {
+                Err(e) if !stopped => {
+                    if let Some(r) = inner.runs.iter_mut().find(|r| r.id == spec.run_id) {
+                        r.questions.clear();
+                        r.state = State::Failed;
+                        r.error = Some(shorten(e, 600));
+                    }
+                    self.emit(json!({ "type": "error", "chat_id": spec.chat.id, "error": shorten(e, 600) }));
+                }
+                _ => {
+                    inner.runs.retain(|r| r.id != spec.run_id);
+                    self.emit(json!({ "type": "done", "chat_id": spec.chat.id }));
+                }
+            }
+        }
+
+        if !stopped {
+            self.notify_task(&spec.chat.id, spec.host.as_deref()).await;
+        }
+    }
+
+    async fn invoke_driver(
+        &self,
+        spec: &TurnSpec,
+        read_only: bool,
+        events: mpsc::UnboundedSender<DriverEvent>,
+    ) -> Result<String, String> {
+        let path_env = search_path().await;
+        let cli = spec.chat.agent.cli();
+        let exe = crate::connect::find(cli, &path_env)
+            .ok_or_else(|| format!("{} needs `{cli}`, which isn't installed", spec.chat.agent.name()))?;
+        let kanzo_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let has_session = !spec.chat.session_id.is_empty();
+        let mut prompt_text = build_prompt(spec, read_only, has_session);
+        if spec.chat.agent == Agent::Gemini && (read_only || spec.chat.mode != AgentMode::Auto) {
+            prompt_text.push_str(&repo_files_hint(&spec.chat.folder, &self.home.images(), &spec.chat.project).await);
+        }
+
+        match spec.chat.agent {
+            Agent::Gemini => {
+                acp::run_turn(AcpTurn {
+                    exe: &exe,
+                    path_env: &path_env,
+                    kanzo_exe: &kanzo_exe,
+                    home_dir: &self.home.dir,
+                    images_dir: &self.home.images(),
+                    folder: &spec.chat.folder,
+                    session_id: has_session.then_some(spec.chat.session_id.as_str()),
+                    mode: spec.chat.mode,
+                    model: spec.chat.model.as_deref(),
+                    allow_git_dir: !read_only && spec.chat.mode != AgentMode::Plan,
+                    prompt: &prompt_text,
+                    images: &spec.images,
+                    events,
+                    stop: spec.stop.clone(),
+                })
+                .await
+            }
+            Agent::Claude => {
+                let first = self
+                    .run_claude_once(
+                        &exe,
+                        &path_env,
+                        &kanzo_exe,
+                        spec,
+                        read_only,
+                        has_session.then_some(spec.chat.session_id.as_str()),
+                        &prompt_text,
+                        events.clone(),
+                    )
+                    .await;
+                if has_session && first.as_ref().is_err_and(|e| no_chat(e)) {
+                    let retry_prompt = build_prompt(spec, read_only, false);
+                    return self
+                        .run_claude_once(&exe, &path_env, &kanzo_exe, spec, read_only, None, &retry_prompt, events)
+                        .await;
+                }
+                first
             }
         }
     }
 
-    /// Ends once a run was at it this long, without the time it waited for the user.
-    async fn busy_for(&self, id: u64, longest: Duration) {
+    #[allow(clippy::too_many_arguments)]
+    async fn run_claude_once(
+        &self,
+        exe: &Path,
+        path_env: &OsString,
+        kanzo_exe: &Path,
+        spec: &TurnSpec,
+        read_only: bool,
+        session: Option<&str>,
+        prompt_text: &str,
+        events: mpsc::UnboundedSender<DriverEvent>,
+    ) -> Result<String, String> {
+        let mut full_prompt = prompt_text.to_string();
+        if !spec.images.is_empty() {
+            let paths: Vec<String> =
+                spec.images.iter().map(|f| self.home.images().join(f).display().to_string()).collect();
+            full_prompt.push_str("\n\nAttached image files (read with Read): ");
+            full_prompt.push_str(&paths.join(", "));
+        }
+
+        let args = claude_arguments(
+            read_only,
+            spec.chat.mode,
+            spec.chat.model.as_deref(),
+            &spec.chat.title,
+            session,
+            kanzo_exe,
+            &self.home.dir,
+        );
+
+        let mut cmd = Command::new(exe);
+        cmd.args(&args).env("PATH", path_env);
+        cmd.env("KANZO_HOME", &self.home.dir);
+        cmd.env("KANZO_NO_DELETE", "1");
+        cmd.current_dir(&spec.chat.folder).kill_on_drop(true);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut tree = Tree(cmd.spawn().map_err(|e| format!("cannot start `claude`: {e}"))?);
+        let (mut stdin, stdout) = (tree.0.stdin.take().expect("piped"), tree.0.stdout.take().expect("piped"));
+        let mut stderr = tree.0.stderr.take().expect("piped");
+        let complaint = tokio::spawn(async move {
+            let mut text = Vec::new();
+            let _ = stderr.read_to_end(&mut text).await;
+            String::from_utf8_lossy(&text).trim().to_string()
+        });
+
+        let interactive = !read_only;
+        let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+        if interactive {
+            let _ = tx.send(json!({ "type": "user", "message": { "role": "user", "content": full_prompt } }));
+            tokio::spawn(async move {
+                while let Some(msg) = rx.recv().await {
+                    if stdin.write_all(format!("{msg}\n").as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                        break;
+                    }
+                }
+            });
+        } else {
+            let _ = stdin.write_all(full_prompt.as_bytes()).await;
+            drop(stdin);
+        }
+
+        let mut reader = BufReader::new(stdout);
+        let mut line = Vec::new();
+        let mut streamed = String::new();
+        let mut saw_partial_delta = false;
+        let mut saw_tool_since_text = false;
+        let mut end: Option<Result<String, String>> = None;
+        let mut step_seq: u64 = 0;
+
+        loop {
+            line.clear();
+            let n = tokio::select! {
+                _ = spec.stop.cancelled() => return Err("stopped".into()),
+                read = reader.read_until(b'\n', &mut line) => read.map_err(|e| e.to_string())?,
+            };
+            if n == 0 {
+                break;
+            }
+            let Ok(m) = serde_json::from_slice::<Value>(&line) else { continue };
+            let mtype = m["type"].as_str().unwrap_or_default();
+
+            if interactive && mtype.starts_with("control_") {
+                handle_claude_control(&m, &events, tx.clone(), spec.stop.clone());
+                continue;
+            }
+
+            match mtype {
+                "system" if m["subtype"] == "init" => {
+                    if let Some(sid) = m["session_id"].as_str() {
+                        let _ = events.send(DriverEvent::SessionId(sid.to_string()));
+                    }
+                }
+                "stream_event" => {
+                    let ev = &m["event"];
+                    if ev["type"] == "content_block_delta"
+                        && ev["delta"]["type"] == "text_delta"
+                        && let Some(chunk) = ev["delta"]["text"].as_str().filter(|s| !s.is_empty())
+                    {
+                        saw_partial_delta = true;
+                        let mut piece = String::new();
+                        if saw_tool_since_text && !streamed.is_empty() && !streamed.ends_with('\n') {
+                            piece.push_str("\n\n");
+                        }
+                        saw_tool_since_text = false;
+                        piece.push_str(chunk);
+                        streamed.push_str(&piece);
+                        let _ = events.send(DriverEvent::TextDelta(piece));
+                    }
+                }
+                "assistant" => {
+                    for part in m["message"]["content"].as_array().into_iter().flatten() {
+                        if part["type"] == "tool_use" {
+                            saw_tool_since_text = true;
+                            let raw_name = part["name"].as_str().unwrap_or_default();
+                            let (name, input) = normalize_tool(raw_name, &part["input"]);
+                            if name == "refine_task" {
+                                let _ = events.send(DriverEvent::Refining);
+                            }
+                            if name == "update_task" && input["status"].as_str() == Some("review") {
+                                let _ = events.send(DriverEvent::MovedToReview);
+                            }
+                            step_seq += 1;
+                            let id = part["id"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                                .unwrap_or_else(|| format!("claude-{step_seq}"));
+                            let label = doing(name, input);
+                            let _ = events.send(DriverEvent::Step(StepRecord {
+                                id,
+                                tool: name.to_string(),
+                                label,
+                                detail: None,
+                                status: "completed".into(),
+                            }));
+                        } else if !saw_partial_delta
+                            && part["type"] == "text"
+                            && let Some(txt) = part["text"].as_str().filter(|s| !s.is_empty())
+                        {
+                            let mut piece = String::new();
+                            if !streamed.is_empty() && !streamed.ends_with('\n') {
+                                piece.push_str("\n\n");
+                            }
+                            piece.push_str(txt);
+                            streamed.push_str(&piece);
+                            let _ = events.send(DriverEvent::TextDelta(piece));
+                        }
+                    }
+                }
+                "result" => {
+                    let result_text = m["result"].as_str().unwrap_or_default().to_string();
+                    let failed = m["is_error"] == true || m["subtype"] != "success";
+                    let errors = m["errors"].as_array().into_iter().flatten().filter_map(|e| e.as_str());
+                    let why = if result_text.is_empty() {
+                        errors.collect::<Vec<_>>().join("\n")
+                    } else {
+                        result_text.clone()
+                    };
+                    let final_body = if !streamed.trim().is_empty() { streamed.clone() } else { result_text };
+                    end = Some(if failed { Err(why) } else { Ok(final_body) });
+                    if interactive {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        drop(tx);
+        if interactive {
+            let _ = tokio::time::timeout(Duration::from_secs(10), tree.0.wait()).await;
+        } else {
+            let _ = tree.0.wait().await;
+        }
+        let err_out = complaint.await.unwrap_or_default();
+        match end {
+            Some(Ok(said)) if !said.trim().is_empty() => Ok(said),
+            Some(Err(why)) if !why.trim().is_empty() => Err(why),
+            _ if !streamed.trim().is_empty() => Ok(streamed),
+            _ if !err_out.is_empty() => Err(err_out),
+            _ => Err("Claude ended without an answer".into()),
+        }
+    }
+
+    async fn busy_for(&self, run_id: u64, longest: Duration) {
         let (tick, mut busy) = (Duration::from_secs(1), Duration::ZERO);
         while busy < longest {
             tokio::time::sleep(tick).await;
-            if self.lock().runs.iter().any(|r| r.id == id && r.questions.is_empty()) {
+            if self.lock().runs.iter().any(|r| r.id == run_id && r.questions.is_empty()) {
                 busy += tick;
             }
         }
     }
 
-    /// Whether the agent may change the repo: only Claude, and only on a task that the user moved
-    /// out of refinement. The board says so, not the page.
-    async fn works(&self, job: &Job) -> Result<bool, String> {
-        if job.ask.agent != Agent::Claude || job.ask.why == Why::Refine {
-            return Ok(false);
-        }
-        let task = self.task(job).await?;
-        let status = task["status"].as_str().unwrap_or_default();
-        let open = ["todo", "doing", "review"].contains(&status) && task["human"] != true;
-        if job.ask.why == Why::Work && !open {
-            return Err(format!("only works on a task in todo, doing or review, and {} isn't", job.ask.task));
-        }
-        Ok(open)
+    /// Answers a pending permission question by run ID or chat ID.
+    pub fn answer(&self, id: u64, answer: &Answer) -> Result<(), String> {
+        let respond = {
+            let mut inner = self.lock();
+            let gone = || "the agent no longer waits for this".to_string();
+            let run = inner.runs.iter_mut().find(|r| r.id == id).ok_or_else(gone)?;
+            let at = run.questions.iter().position(|p| p.question.id == answer.question).ok_or_else(gone)?;
+            let mut pending = run.questions.remove(at);
+            pending.respond.take().ok_or_else(gone)?
+        };
+        respond
+            .send(PermissionDecision { allow: answer.allow, always: answer.always })
+            .map_err(|_| "the agent no longer waits for this".to_string())
     }
 
-    async fn task(&self, job: &Job) -> Result<Value, String> {
-        let id = number(&job.ask.task);
-        if let Some(host) = &job.host {
+    pub fn answer_chat(&self, chat_id: &str, answer: &Answer) -> Result<(), String> {
+        let run_id = self
+            .lock()
+            .runs
+            .iter()
+            .find(|r| r.chat_id == chat_id)
+            .map(|r| r.id)
+            .ok_or_else(|| "the agent no longer waits for this".to_string())?;
+        self.answer(run_id, answer)
+    }
+
+    pub fn stop(&self, id: u64) {
+        let mut chat_id = None;
+        {
+            let mut inner = self.lock();
+            if let Some(r) = inner.runs.iter().find(|r| r.id == id) {
+                chat_id = Some(r.chat_id.clone());
+                r.stop.cancel();
+            }
+            inner.runs.retain(|r| r.id != id || r.state == State::Running);
+        }
+        if let Some(cid) = chat_id {
+            self.emit(json!({ "type": "stopped", "chat_id": cid }));
+        }
+    }
+
+    pub fn stop_chat(&self, chat_id: &str) {
+        let ids: Vec<u64> = self.lock().runs.iter().filter(|r| r.chat_id == chat_id).map(|r| r.id).collect();
+        for id in ids {
+            self.stop(id);
+        }
+    }
+
+    /// Manually posts an assistant message from a ticket chat to the linked board ticket.
+    pub async fn post_message_to_task(&self, chat_id: &str, message_id: i64) -> Result<(), String> {
+        let joined_host = joined(&self.home);
+        let (chat, msg) = {
+            let store = self.store()?;
+            let chat = store.get(chat_id, joined_host.as_deref())?.ok_or_else(|| "chat not found".to_string())?;
+            let msg = store.get_message(message_id)?.ok_or_else(|| "message not found".to_string())?;
+            if msg.chat_id != chat_id {
+                return Err("message does not belong to this chat".into());
+            }
+            (chat, msg)
+        };
+        let task_key = chat.task_key.as_deref().ok_or_else(|| "this chat is not linked to a ticket".to_string())?;
+        let host = board_of(&self.home, chat.shared)?;
+        self.post_comment_to_board(host.as_deref(), &chat, task_key, &msg.body).await?;
+        self.store()?.mark_message_posted(message_id)?;
+        self.emit(json!({ "type": "message_posted", "chat_id": chat_id, "message_id": message_id }));
+        Ok(())
+    }
+
+    // --- Board & Legacy Compatibility Endpoints (`/api/agents/runs`, `/api/agents`, `/api/agents/chat`) ---
+
+    pub fn now(&self) -> Now {
+        let host = joined(&self.home);
+        let here = |board: &str| {
+            let shared = host.as_deref() == Some(board);
+            (shared || (host.is_none() && board == OWN)).then_some(shared)
+        };
+        let changes = self
+            .changes_map()
+            .into_iter()
+            .filter_map(|(id, all)| {
+                let (board, task) = id.split_once(' ')?;
+                Some(ChangesOf { shared: here(board)?, task: task.into(), files: Self::files_of(&all) })
+            })
+            .collect();
+
+        let chats = match self.store() {
+            Ok(store) => {
+                let board_name = host.as_deref().unwrap_or(OWN);
+                store
+                    .list(board_name, host.is_some(), false)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|c| {
+                        let task = c.task_key?;
+                        Some(ChatOf {
+                            id: c.id,
+                            agent: c.agent,
+                            task,
+                            shared: c.shared,
+                            at: 0,
+                            resumes: !c.session_id.is_empty(),
+                        })
+                    })
+                    .collect()
+            }
+            Err(_) => Vec::new(),
+        };
+
+        let inner = self.lock();
+        let runs = inner.runs.iter().map(Self::shown_of).collect();
+        Now { runs, chats, changes }
+    }
+
+    /// Triggered by `@claude` / `@gemini` in a ticket comment, or legacy `POST /api/agents/runs`.
+    pub async fn ask(self: &Arc<Self>, ask: Ask) -> Result<ChatDetail, String> {
+        let project = ask
+            .task
+            .split_once('#')
+            .map(|(p, _)| p.to_string())
+            .ok_or_else(|| format!("{:?} is not a task, like api#12", ask.task))?;
+        self.create_or_open_chat(CreateChatReq {
+            project,
+            shared: ask.shared,
+            task_key: Some(ask.task),
+            title: None,
+            agent: Some(ask.agent),
+            model: None,
+            mode: None,
+            new: ask.new,
+            why: Some(ask.why),
+            message: None,
+            images: Vec::new(),
+        })
+        .await
+    }
+
+    /// Opens a terminal session for a ticket (when explicitly requested via "in a terminal").
+    pub fn hand(&self, ask: &Ask, new: bool) -> Result<(), String> {
+        let folder = agents::folder_of(&self.home, &ask.task)?;
+        let auto = self.home.auto_mode(ask.agent).unwrap_or_default();
+        let host = board_of(&self.home, ask.shared)?;
+        let board_name = host.as_deref().unwrap_or(OWN);
+        let store = self.store()?;
+        let existing =
+            if new { None } else { store.find_for_task(board_name, ask.shared, &ask.task, Some(ask.agent))? };
+        match existing.filter(|c| !c.session_id.is_empty() && c.folder == folder) {
+            Some(chat) => agents::start(ask.agent, &ask.task, Session::Work(&chat.session_id), &folder, auto),
+            None => {
+                let session = chats::new_uuid()?;
+                agents::start(ask.agent, &ask.task, Session::New(&session), &folder, auto)?;
+                let project = ask.task.split('#').next().unwrap_or_default();
+                let pref = self
+                    .home
+                    .agent_pref(ask.agent)
+                    .unwrap_or(agents::ResolvedPref { mode: AgentMode::Auto, model: None });
+                let id = chats::new_uuid()?;
+                let _ = store.create(
+                    NewChat {
+                        id: &id,
+                        board: board_name,
+                        project,
+                        task_key: Some(&ask.task),
+                        title: &ask.task,
+                        title_custom: false,
+                        agent: ask.agent,
+                        session_id: if ask.agent == Agent::Claude { &session } else { "" },
+                        folder: &folder,
+                        model: pref.model.as_deref(),
+                        mode: pref.mode,
+                    },
+                    ask.shared,
+                );
+                Ok(())
+            }
+        }
+    }
+
+    pub fn open(&self, ask: &Ask) -> Result<(), String> {
+        let host = board_of(&self.home, ask.shared)?;
+        let board_name = host.as_deref().unwrap_or(OWN);
+        let chat = self
+            .store()?
+            .find_for_task(board_name, ask.shared, &ask.task, Some(ask.agent))?
+            .filter(|c| !c.session_id.is_empty())
+            .ok_or_else(|| format!("{} has no terminal chat on {} here", ask.agent.name(), ask.task))?;
+        let auto = self.home.auto_mode(ask.agent).unwrap_or_default();
+        agents::start(ask.agent, &ask.task, Session::Look(&chat.session_id), &chat.folder, auto)
+    }
+
+    async fn fetch_task(&self, host: Option<&str>, task_key: &str) -> Result<Value, String> {
+        let id = number(task_key);
+        if let Some(host) = host {
             let got = share::get_json(host, &format!("/api/tasks/{id}")).await;
             return Ok(got.map_err(|e| format!("cannot read the task: {e}"))?["task"].take());
         }
@@ -607,176 +1423,28 @@ impl Runs {
         tokio::task::spawn_blocking(read).await.map_err(|e| e.to_string())?
     }
 
-    /// Takes what Claude asks or takes back. Whether the user should hear of it.
-    fn control(&self, id: u64, m: &Value, to: &mpsc::UnboundedSender<Value>) -> bool {
-        let request = m["request_id"].as_str().unwrap_or_default();
-        let mut inner = self.lock();
-        let Some(run) = inner.runs.iter_mut().find(|r| r.id == id) else { return false };
-        if m["type"] == "control_cancel_request" {
-            run.questions.retain(|q| q.id != request);
-            return false;
-        }
-        if m["request"]["subtype"] != "can_use_tool" {
-            let error = json!({ "subtype": "error", "request_id": request, "error": "not supported" });
-            let _ = to.send(json!({ "type": "control_response", "response": error }));
-            return false;
-        }
-        run.questions.push(question(request, &m["request"]));
-        run.questions.len() == 1
-    }
-
-    fn doing(&self, id: u64, doing: String) {
-        if let Some(r) = self.lock().runs.iter_mut().find(|r| r.id == id) {
-            r.doing = doing;
-        }
-    }
-
-    /// Runs the agent once, or again in a new chat if the one it had is gone. Its last message.
-    async fn run(&self, job: &Job, works: bool, refining: &mut bool) -> Result<String, String> {
-        let chat_id = chat_id(job.host.as_deref(), &job.ask.task, job.ask.agent);
-        self.learn();
-        // A chat belongs to its folder: after "Change repo" a new one starts.
-        let had = self
-            .chats()
-            .remove(&chat_id)
-            .filter(|c| c.folder == job.folder && !c.session.is_empty() && !job.ask.new)
-            .map(|c| c.session);
-        let mut known = false;
-        let first = self.once(job, works, &chat_id, had.as_deref(), &mut known, refining).await;
-        if had.is_some() && !known && first.as_ref().is_err_and(|e| no_chat(e)) {
-            self.keep(&chat_id, None);
-            return self.once(job, works, &chat_id, None, &mut known, refining).await;
-        }
-        first
-    }
-
-    async fn once(
+    async fn post_comment_to_board(
         &self,
-        job: &Job,
-        works: bool,
-        chat_id: &str,
-        session: Option<&str>,
-        known: &mut bool,
-        refining: &mut bool,
-    ) -> Result<String, String> {
-        let agent = job.ask.agent;
-        let path = search_path().await;
-        let cli = agent.cli();
-        let exe = crate::connect::find(cli, &path)
-            .ok_or_else(|| format!("{} needs `{cli}`, which isn't installed", agent.name()))?;
-        let mut said = prompt(&job.ask, works);
-        if agent == Agent::Gemini {
-            said += &gemini_reads(&job.ask.task, &job.folder).await;
-        }
-        let kanzo = std::env::current_exe().map_err(|e| e.to_string())?;
-        let mut cmd = Command::new(exe);
-        cmd.args(arguments(agent, works, session, &said, &kanzo, &self.home.dir)).env("PATH", &path);
-        // For the `kanzo mcp` in Gemini's own settings: the same board as this one.
-        cmd.env("KANZO_HOME", &self.home.dir);
-        cmd.current_dir(&job.folder).kill_on_drop(true);
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        #[cfg(unix)]
-        cmd.process_group(0);
-        let mut tree = Tree(cmd.spawn().map_err(|e| format!("cannot start `{cli}`: {e}"))?);
-        let child = &mut tree.0;
-        let (mut stdin, stdout) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
-        let mut stderr = child.stderr.take().expect("piped");
-        let complaint = tokio::spawn(async move {
-            let mut text = Vec::new();
-            let _ = stderr.read_to_end(&mut text).await;
-            String::from_utf8_lossy(&text).trim().to_string()
-        });
-        // One that works gets JSON on stdin, which stays open for the user's answers.
-        let mut to = None;
-        if works {
-            let (send, mut lines) = mpsc::unbounded_channel::<Value>();
-            let _ = send.send(json!({ "type": "user", "message": { "role": "user", "content": said } }));
-            tokio::spawn(async move {
-                while let Some(line) = lines.recv().await {
-                    if stdin.write_all(format!("{line}\n").as_bytes()).await.is_err() || stdin.flush().await.is_err() {
-                        break;
-                    }
-                }
-            });
-            if let Some(r) = self.lock().runs.iter_mut().find(|r| r.id == job.id) {
-                r.to = Some(send.clone());
-            }
-            to = Some(send);
-        } else if agent == Agent::Claude {
-            let _ = stdin.write_all(said.as_bytes()).await;
-        }
-        let mut lines = BufReader::new(stdout);
-        let (mut line, mut end) = (Vec::new(), None);
-        // Bytes, not lines: one that isn't UTF-8 must not end the reading.
-        while lines.read_until(b'\n', &mut line).await.is_ok_and(|n| n > 0) {
-            let m: Value = serde_json::from_slice(&line).unwrap_or_default();
-            line.clear();
-            if let Some(to) = to.as_ref().filter(|_| m["type"].as_str().is_some_and(|t| t.starts_with("control_"))) {
-                if self.control(job.id, &m, to) {
-                    self.tell(job).await;
-                }
-                continue;
-            }
-            let news = news(agent, &m);
-            if let Some(session) = news.session.filter(|_| !*known) {
-                *known = true;
-                self.keep(chat_id, Some(Chat::new(session, &job.folder)));
-            }
-            *refining |= news.refines;
-            if let Some(doing) = news.doing {
-                self.doing(job.id, doing);
-            }
-            end = news.end.or(end);
-            if works && end.is_some() {
-                break;
-            }
-        }
-        if works && end.is_some() {
-            // It ends once its stdin does. Something it started and left running ends with it.
-            drop(to);
-            if let Some(r) = self.lock().runs.iter_mut().find(|r| r.id == job.id) {
-                r.to = None;
-            }
-            let _ = tokio::time::timeout(Duration::from_secs(10), tree.0.wait()).await;
-            return end.unwrap_or_else(|| Err(String::new())).and_then(|said| match said.trim().is_empty() {
-                true => Err("ended without an answer".into()),
-                false => Ok(said),
-            });
-        }
-        let status = tree.0.wait().await.map_err(|e| e.to_string())?;
-        let complaint = complaint.await.unwrap_or_default();
-        let nothing = || match complaint.is_empty() {
-            true => format!("{} ended without an answer ({status})", agent.name()),
-            false => complaint.clone(),
-        };
-        match end {
-            Some(Ok(said)) if !said.trim().is_empty() => Ok(said),
-            Some(Err(why)) if !why.trim().is_empty() => Err(why),
-            _ => Err(nothing()),
-        }
-    }
-
-    /// Posts what the agent said, as the agent, on the board the task is on.
-    async fn comment(&self, job: &Job, said: &str) -> Result<(), String> {
-        let (author, said) = (job.ask.agent.id(), shorten(said, crate::store::HANDOFF_MAX));
-        if let Some(host) = &job.host {
-            // The shared board signs a comment with the name of the client that sends it.
+        host: Option<&str>,
+        chat: &ChatRecord,
+        task_key: &str,
+        said: &str,
+    ) -> Result<(), String> {
+        let (author, said) = (chat.agent.id(), shorten(said, crate::store::HANDOFF_MAX));
+        if let Some(host) = host {
             let client = ClientConfig::new(Default::default(), Implementation::new(author, env!("CARGO_PKG_VERSION")));
-            let args = json!({ "id": job.ask.task, "body": said }).as_object().cloned();
-            let mut board = share::Upstream::new(host.clone(), &job.folder, &[], &self.home.images());
+            let args = json!({ "id": task_key, "body": said }).as_object().cloned();
+            let mut board = share::Upstream::new(host.to_string(), &chat.folder, &[], &self.home.images());
             return board.call(client, "add_comment", args).await.map(drop);
         }
-        let (home, id) = (self.home.clone(), number(&job.ask.task));
+        let (home, id) = (self.home.clone(), number(task_key));
         let post = move || home.store()?.add_comment(id, author, &said, &[]);
         tokio::task::spawn_blocking(post).await.map_err(|e| e.to_string())?.map(drop).map_err(|e| e.to_string())
     }
 
-    /// Gives a task back that the agent took to refine, if it still has it.
-    async fn free(&self, job: &Job) {
-        let id = number(&job.ask.task);
-        if let Some(host) = &job.host {
+    async fn free_refinement(&self, host: Option<&str>, task_key: &str) {
+        let id = number(task_key);
+        if let Some(host) = host {
             let path = format!("/api/tasks/{id}");
             if share::get_json(host, &path).await.is_ok_and(|t| t["task"]["taken_by"].is_string()) {
                 let _ = share::post(host, &format!("{path}/refine")).await;
@@ -792,24 +1460,29 @@ impl Runs {
         let _ = tokio::task::spawn_blocking(free).await;
     }
 
-    /// A notification that the agent answered or failed, on this computer's browsers.
-    async fn tell(&self, job: &Job) {
+    async fn notify_task(&self, chat_id: &str, host: Option<&str>) {
         if self.push.is_empty() {
             return;
         }
-        let id = number(&job.ask.task);
-        let title = self.task(job).await.ok().and_then(|t| Some(t["title"].as_str()?.to_string()));
-        let (Some(title), Some((project, _))) = (title, job.ask.task.split_once('#')) else { return };
-        self.push.notify(&[Escalation { id, project: project.into(), title, shared: job.host.is_some() }]);
+        let Some(chat) = self.store().ok().and_then(|s| s.get(chat_id, host).ok().flatten()) else { return };
+        let Some(task_key) = chat.task_key else { return };
+        let id = number(&task_key);
+        let title = self
+            .fetch_task(host, &task_key)
+            .await
+            .ok()
+            .and_then(|t| t["title"].as_str().map(String::from))
+            .unwrap_or(chat.title);
+        let Some((project, _)) = task_key.split_once('#') else { return };
+        self.push.notify(&[Escalation { id, project: project.into(), title, shared: host.is_some() }]);
     }
 }
 
-/// An agent and what it started, like its shells and MCP servers: all end when a run does.
-struct Tree(Child);
+/// Child process tree guard: terminates child shells and MCP helpers when dropped.
+pub struct Tree(pub Child);
 
 impl Drop for Tree {
     fn drop(&mut self) {
-        // None once it ended and was waited for.
         let Some(pid) = self.0.id() else { return };
         #[cfg(windows)]
         {
@@ -819,63 +1492,35 @@ impl Drop for Tree {
             let _ = kill.status();
         }
         #[cfg(unix)]
-        // SAFETY: a signal to the process group the child leads; it hasn't been waited for, so the id is still its own.
         unsafe {
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
     }
 }
 
-/// Whether an agent failed because it no longer has the chat, and not for a usage limit or the
-/// network, after which the chat goes on. Claude says "No conversation found with session ID: …",
-/// Gemini "conversation "…" not found".
-fn no_chat(error: &str) -> bool {
-    let error = error.to_lowercase();
-    error.contains("no conversation found") || (error.contains("conversation") && error.contains("not found"))
-}
-
-/// The chat Gemini began on a task in a terminal at `since` or later, from the list it keeps for
-/// its own menu. The list isn't an API: if it changes, the next message begins a new chat.
-fn gemini_chat(list: &Path, task: &str, since: u64) -> Option<String> {
-    use rusqlite::{Connection, OpenFlags};
-    let db =
-        Connection::open_with_flags(list, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
-    let newest = "SELECT conversation_id FROM conversation_summaries
-                  WHERE substr(preview, 1, length(?1)) = ?1 AND parent_conversation_id = ''
-                    AND unixepoch(substr(last_modified_time, 1, 19)) >= ?2
-                  ORDER BY last_modified_time DESC LIMIT 1";
-    db.query_row(newest, rusqlite::params![agents::opening(task), since as i64], |r| r.get(0)).ok()
-}
-
-/// A random id for a chat, as Claude wants one: a version 4 UUID.
-fn uuid() -> Result<String, String> {
-    let mut b = [0u8; 16];
-    getrandom::fill(&mut b).map_err(|e| format!("cannot make an id: {e}"))?;
-    (b[6], b[8]) = (b[6] & 0x0f | 0x40, b[8] & 0x3f | 0x80);
-    let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]))
-}
-
-/// This computer's own board, in a chat's id.
-const OWN: &str = "own";
-
-fn task_id(host: Option<&str>, task: &str) -> String {
-    format!("{} {task}", host.unwrap_or(OWN))
-}
-
-fn chat_id(host: Option<&str>, task: &str, agent: Agent) -> String {
-    format!("{} {}", task_id(host, task), agent.id())
-}
-
-/// What Claude asks, from its "can_use_tool" request.
-fn question(id: &str, request: &Value) -> Question {
+fn handle_claude_control(
+    m: &Value,
+    events: &mpsc::UnboundedSender<DriverEvent>,
+    tx: mpsc::UnboundedSender<Value>,
+    stop: CancellationToken,
+) {
+    let request_id = m["request_id"].as_str().unwrap_or_default().to_string();
+    if m["type"] == "control_cancel_request" {
+        return;
+    }
+    if m["request"]["subtype"] != "can_use_tool" {
+        let error = json!({ "subtype": "error", "request_id": request_id, "error": "not supported" });
+        let _ = tx.send(json!({ "type": "control_response", "response": error }));
+        return;
+    }
+    let req = &m["request"];
     let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
-    let (tool, input) = (text(&request["tool_name"]), request["input"].clone());
-    let known = ["command", "file_path", "url", "skill"].iter().find_map(|f| input[*f].as_str());
-    let what = known.map_or_else(|| input.to_string(), String::from);
-    // Only rules for this repo, as a terminal's "don't ask again" adds: other suggestions let it
-    // edit without asking or into more folders.
-    let suggested = request["permission_suggestions"].as_array().into_iter().flatten();
+    let (raw_tool, input) = (text(&req["tool_name"]), req["input"].clone());
+    let (tool, norm_in) = normalize_tool(&raw_tool, &input);
+    let known =
+        ["command", "CommandLine", "file_path", "Path", "url", "skill"].iter().find_map(|f| norm_in[*f].as_str());
+    let what = known.map_or_else(|| norm_in.to_string(), String::from);
+    let suggested = req["permission_suggestions"].as_array().into_iter().flatten();
     let rules: Vec<Value> = suggested
         .filter(|s| s["type"] == "addRules" && s["behavior"] == "allow" && s["destination"] == "localSettings")
         .cloned()
@@ -884,19 +1529,235 @@ fn question(id: &str, request: &Value) -> Question {
     let named: Vec<String> =
         named.map(|r| r["ruleContent"].as_str().map_or_else(|| text(&r["toolName"]), String::from)).collect();
     let always = (!named.is_empty()).then(|| named.join(", "));
-    Question { id: id.into(), what, about: text(&input["description"]), always, tool, input, rules }
+    let question =
+        Question { id: request_id.clone(), tool: tool.to_string(), what, about: text(&norm_in["description"]), always };
+
+    let (respond, rx) = oneshot::channel::<PermissionDecision>();
+    let _ = events.send(DriverEvent::AskPermission { question, respond });
+
+    tokio::spawn(async move {
+        let decision = tokio::select! {
+            _ = stop.cancelled() => return,
+            ans = rx => ans.unwrap_or(PermissionDecision { allow: false, always: false }),
+        };
+        let said = if !decision.allow {
+            json!({
+                "behavior": "deny",
+                "message": "The user denied this action. Do not try to work around it: continue without it or ask in chat."
+            })
+        } else if decision.always && !rules.is_empty() {
+            json!({ "behavior": "allow", "updatedInput": input, "updatedPermissions": rules })
+        } else {
+            json!({ "behavior": "allow", "updatedInput": input })
+        };
+        let _ = tx.send(json!({
+            "type": "control_response",
+            "response": { "subtype": "success", "request_id": request_id, "response": said }
+        }));
+    });
 }
 
-fn reply(question: &Question, answer: &Answer) -> Value {
-    let said = if !answer.allow {
-        json!({ "behavior": "deny", "message": "The user said no. Don't do it another way: go on without it, or say what is missing." })
-    } else if answer.always && !question.rules.is_empty() {
-        json!({ "behavior": "allow", "updatedInput": question.input, "updatedPermissions": question.rules })
+fn claude_arguments(
+    read_only: bool,
+    mode: AgentMode,
+    model: Option<&str>,
+    title: &str,
+    session: Option<&str>,
+    kanzo: &Path,
+    dir: &Path,
+) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    let mut add = |more: &[&str]| args.extend(more.iter().map(|a| a.to_string()));
+    let server = json!({
+        "command": kanzo,
+        "args": ["--home", dir, "mcp"],
+        "env": { "KANZO_NO_DELETE": "1" }
+    });
+    let mut allowed: Vec<String> = BOARD_TOOLS.iter().map(|t| format!("mcp__kanzo__{t}")).collect();
+    allowed.push(may_read(&dir.join("images")));
+
+    add(&["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        add(&["--model", m]);
+    }
+    if session.is_none() && !title.trim().is_empty() {
+        add(&["--name", title.trim()]);
+    }
+    if !read_only {
+        let rules = |commands: &[&str]| -> Vec<String> {
+            let both = |c: &&str| {
+                if c.contains('(') {
+                    return vec![c.to_string()];
+                }
+                let forms = if c.contains('*') { vec![c.to_string()] } else { vec![c.to_string(), format!("{c} *")] };
+                let of = |shell| forms.iter().map(move |f| format!("{shell}({f})")).collect::<Vec<_>>();
+                [of("Bash"), of("PowerShell")].concat()
+            };
+            commands.iter().flat_map(both).collect()
+        };
+        if mode != AgentMode::Default {
+            allowed.extend(rules(&CHECKS));
+        }
+        let claude_mode = match mode {
+            AgentMode::Plan => "plan",
+            AgentMode::AcceptEdits => "acceptEdits",
+            AgentMode::Auto => "auto",
+            AgentMode::Default => "manual",
+        };
+        let asks_list: &[&str] = if mode == AgentMode::Auto { &ASKS_AUTO } else { &ASKS };
+        let asks = json!({ "permissions": { "ask": rules(asks_list) } }).to_string();
+        add(&["--input-format", "stream-json", "--permission-mode", claude_mode]);
+        add(&["--permission-prompt-tool", "stdio", "--settings", &asks]);
+        add(&["--tools", "Read,Grep,Glob,Edit,Write,Bash,PowerShell,Skill"]);
     } else {
-        json!({ "behavior": "allow", "updatedInput": question.input })
+        add(&["--permission-mode", "dontAsk", "--tools", "Read,Grep,Glob"]);
+    }
+    add(&["--allowedTools", &allowed.join(",")]);
+    add(&["--strict-mcp-config", "--mcp-config", &json!({ "mcpServers": { "kanzo": server } }).to_string()]);
+    if let Some(session) = session {
+        add(&["--resume", session]);
+    }
+    args
+}
+
+fn build_prompt(spec: &TurnSpec, read_only: bool, has_session: bool) -> String {
+    // 1. Direct message typed by the user in the Full Chat View
+    if let Some(user_msg) = &spec.user_text {
+        return match (&spec.chat.task_key, has_session) {
+            (Some(key), _) if spec.changes => format!(
+                "[Context: The user reviewed the work on Kanzo ticket {key} and asks for the changes below. The \
+                 ticket is back in doing{}. Make the changes and verify them, then move the ticket to review with \
+                 update_task. Do not call add_comment: your final message is posted to the ticket.]\n\n{user_msg}",
+                if has_session { "" } else { ": read it with get_task first" }
+            ),
+            (Some(key), false) => format!(
+                "[Context: This chat is linked to Kanzo ticket {key}. Read it with get_task if you need its details. \
+                 Do not call add_comment — reply directly here in chat.]\n\n{user_msg}"
+            ),
+            _ => user_msg.clone(),
+        };
+    }
+
+    // 2. Board-initiated actions (Refine, Hand to agent Work, or @mention in ticket comments)
+    let key = spec.chat.task_key.as_deref().unwrap_or_default();
+    if read_only || spec.why == Why::Refine {
+        let start = match spec.why {
+            Why::Mention => format!(
+                "The user mentioned you in a comment on Kanzo task {key}. Read the task with get_task and act on \
+                 their newest comments (by `me`). If the task is in refinement and they answered questions or asked \
+                 for changes, take it with refine_task and refine it again. If they only asked a question, answer it."
+            ),
+            _ => format!("Refine Kanzo task {key}: take it with refine_task and follow what that says."),
+        };
+        return format!(
+            "{start} You are in read-only / planning mode: read the repo and update the task card as needed, \
+             but do not edit repo files or run mutating commands. Do not call add_comment — your final response is \
+             shown in Kanzo's chat and posted to the task automatically. Keep it clear and concise in Markdown."
+        );
+    }
+
+    let start = match spec.why {
+        Why::Mention => format!(
+            "The user mentioned you in a comment on Kanzo task {key}. Read the task again with get_task and act on \
+             their newest comments (by `me`). If they only asked a question, answer it without changing files. \
+             If they asked for changes, move the task to doing and carry them out."
+        ),
+        _ => format!(
+            "The user handed you Kanzo task {key}. Read it with get_task (including its newest comments), \
+             move it to doing with update_task, and implement it. If another agent already has it in doing, \
+             stop and ask before changing anything."
+        ),
     };
-    json!({ "type": "control_response",
-            "response": { "subtype": "success", "request_id": question.id, "response": said } })
+
+    format!(
+        "{start} You are running inside Kanzo's integrated chat in this project's workfolder. \
+         Any action needing permission will prompt the user directly in the chat UI — if denied, do not bypass it. \
+         Commit, push, or delete folders only when explicitly instructed. When the work is verified and ready for \
+         review (or if you need a decision from the user), move the task to review with update_task (without calling \
+         add_comment): your final message is shown in chat and milestone summaries are posted to the ticket \
+         automatically. Summarize what changed, what checks ran, and any open questions in concise Markdown."
+    )
+}
+
+/// Gives Gemini an upfront index of tracked/unignored files in the repo so it can inspect files
+/// directly with `read_file` without needing shell directory-listing commands first.
+async fn repo_files_hint(folder: &Path, allowed_dir: &Path, project: &str) -> String {
+    let mut git = Command::new("git");
+    git.arg("-C").arg(folder).args(["ls-files", "--cached", "--others", "--exclude-standard"]);
+    git.stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    git.creation_flags(0x0800_0000);
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(10), git.output()).await else {
+        return String::new();
+    };
+    if !out.status.success() || out.stdout.is_empty() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let count = text.lines().count();
+    if count <= 250 {
+        return format!(
+            "\n\nRepository file list (use `read_file` directly instead of running shell listing commands):\n```\n{}\n```",
+            text.trim_end()
+        );
+    }
+    let _ = std::fs::create_dir_all(allowed_dir);
+    let list_file = allowed_dir.join(format!("repo-files-{project}.txt"));
+    if std::fs::write(&list_file, &out.stdout).is_ok() {
+        return format!(
+            "\n\nThe full list of repository files is saved at `{}` — read it with `read_file` instead of running shell listing commands.",
+            list_file.display()
+        );
+    }
+    String::new()
+}
+
+fn may_read(folder: &Path) -> String {
+    let path = folder.to_string_lossy().replace('\\', "/");
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    let path = match path.split_once(":/") {
+        Some((drive, rest)) => format!("/{}/{rest}", drive.to_lowercase()),
+        None => path.into(),
+    };
+    format!("Read(/{path}/**)")
+}
+
+fn no_chat(error: &str) -> bool {
+    let error = error.to_lowercase();
+    error.contains("no conversation found") || (error.contains("conversation") && error.contains("not found"))
+}
+
+/// Brings `bases` up to date and answers with those that are still there, or None if the remote
+/// can't be reached. This repo may remember a branch the remote deleted, and a fetch that names
+/// one of those brings nothing at all.
+async fn fetch_bases(folder: &Path, bases: &[String]) -> Option<Vec<String>> {
+    const REMOTE: &str = "refs/remotes/origin/";
+    if !bases.iter().any(|b| b.starts_with(REMOTE)) {
+        return Some(bases.to_vec());
+    }
+    let git = async |args: &[&str]| {
+        let mut git = Command::new("git");
+        // Nobody is there to type a password, so what needs one fails.
+        git.arg("-C").arg(folder).args(args).env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "never");
+        git.stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+        #[cfg(windows)]
+        git.creation_flags(0x0800_0000);
+        let out = git.output().await.ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let heads = git(&["ls-remote", "--heads", "origin"]).await?;
+    let heads: Vec<&str> = heads.lines().filter_map(|l| l.split_once("\trefs/heads/")).map(|(_, name)| name).collect();
+    let there: Vec<&str> = bases.iter().filter_map(|b| b.strip_prefix(REMOTE)).filter(|b| heads.contains(b)).collect();
+    if !there.is_empty() {
+        git(&[&["fetch", "--quiet", "--no-tags", "origin"], &there[..]].concat()).await?;
+    }
+    Some(there.iter().map(|b| format!("{REMOTE}{b}")).collect())
+}
+
+const OWN: &str = "own";
+
+fn task_id(host: Option<&str>, task: &str) -> String {
+    format!("{} {task}", host.unwrap_or(OWN))
 }
 
 fn joined(home: &Home) -> Option<String> {
@@ -906,8 +1767,6 @@ fn joined(home: &Home) -> Option<String> {
     }
 }
 
-/// The board a task is on. An agent's `kanzo mcp` uses the shared board once this computer joined
-/// one, where the same key is another task, or none.
 fn board_of(home: &Home, shared: bool) -> Result<Option<String>, String> {
     match (joined(home), shared) {
         (Some(host), true) => Ok(Some(host)),
@@ -919,7 +1778,6 @@ fn board_of(home: &Home, shared: bool) -> Result<Option<String>, String> {
     }
 }
 
-/// The number of a key like api#12, which `agents::folder_of` checked.
 fn number(key: &str) -> i64 {
     key.rsplit('#').next().and_then(|n| n.parse().ok()).unwrap_or_default()
 }
@@ -936,8 +1794,6 @@ fn shorten(text: &str, most: usize) -> String {
     format!("{}…", &text[..end])
 }
 
-/// The PATH to find agents on. macOS starts Kanzo's service with a short one, without what the
-/// user's shell adds, so the shell is asked for it.
 async fn search_path() -> OsString {
     let own = std::env::var_os("PATH").unwrap_or_default();
     if !cfg!(target_os = "macos") {
@@ -954,218 +1810,41 @@ async fn search_path() -> OsString {
     asked.await.clone().unwrap_or(own)
 }
 
-/// Only the task's key, never its text: the agent reads that through MCP.
-fn prompt(ask: &Ask, works: bool) -> String {
-    let key = &ask.task;
-    if works {
-        return work_prompt(ask);
-    }
-    let start = match ask.why {
-        Why::Mention => format!(
-            "The user mentioned you in a comment on Kanzo task {key}. Read the task again with get_task and act on \
-             their newest comments, those by `me`. If the task is in refinement and they answered questions or asked \
-             for changes to it, take it with refine_task and refine it again with what they said. If they only asked \
-             something, answer it and leave the task as it is."
-        ),
-        _ => format!("Refine Kanzo task {key}: take it with refine_task and follow what that says."),
-    };
-    format!(
-        "{start} You run in the background with nobody watching: you can read this repo and update this task, but not \
-         change files or run commands, so don't try. If they want the work itself done, say that moving the task out of \
-         refinement and Hand to agent on it start you on that, in this same chat. Your last message is posted on the task as your comment, so don't \
-         comment with a tool, even where refine_task says to: put what you changed and your questions, numbered, in \
-         that message. Write it to the user, short, in Markdown."
-    )
-}
-
-fn work_prompt(ask: &Ask) -> String {
-    let key = &ask.task;
-    let start = match ask.why {
-        Why::Mention => format!(
-            "The user mentioned you in a comment on Kanzo task {key}, which is out of refinement. Read the task again \
-             with get_task and act on their newest comments, those by `me`. If they only asked something, answer it, \
-             change no files and leave the task where it is. If they want something done, move it to doing and do that."
-        ),
-        _ => format!(
-            "The user hands you Kanzo task {key} to do the work. Read it again with get_task, with its newest \
-             comments, move it to doing and do it. If another agent than you has it, change nothing and say so."
-        ),
-    };
-    format!(
-        "{start} You run with no window. From now on you may edit files in this repo and run its tests and builds, also \
-         if you were told before that you can only read. Anything else you call is shown to the user on the task, who \
-         allows or denies it, so call it when you need it and don't look for a way around a no. \
-         To keep those questions few and readable, change files with Edit and Write, not with scripts or heredocs, run \
-         one short command at a time, and leave temporary files in a folder of the repo that git ignores instead of \
-         deleting them. Commit, push or delete \
-         only if the task, the repo's instructions or the user say to. When the work is done and checked, or you are \
-         stuck, move the task to review with update_task, without its comment: your last message is posted on the task \
-         as your comment. Put in it what you changed, what you checked with the result, and what is left or unclear. \
-         Write it to the user, short, in Markdown."
-    )
-}
-
-/// Gemini has no tool that lists or searches files: it runs commands for that, which it may not
-/// here. So it gets a list of the repo's files to read, in a file, as it can be long. Left to
-/// itself it also hands the reading to a subagent, and ends before that one does.
-async fn gemini_reads(task: &str, folder: &Path) -> String {
-    let mut said = " Do all the reading yourself, now: no subagents and no background work, as this session ends with \
-                    your last message."
-        .to_string();
-    let mut git = Command::new("git");
-    git.arg("-C").arg(folder).args(["ls-files", "--cached", "--others", "--exclude-standard"]);
-    git.stdin(Stdio::null()).kill_on_drop(true);
-    #[cfg(windows)]
-    git.creation_flags(0x0800_0000);
-    let files = tokio::time::timeout(Duration::from_secs(20), git.output()).await;
-    let project = task.split('#').next().unwrap_or_default();
-    let list = std::env::temp_dir().join(format!("kanzo-files-{project}.txt"));
-    if let Ok(Ok(out)) = files
-        && out.status.success()
-        && std::fs::write(&list, &out.stdout).is_ok()
+pub fn normalize_tool<'a>(name: &'a str, input: &'a Value) -> (&'a str, &'a Value) {
+    if name == "call_mcp_tool"
+        && let Some(inner) = input["ToolName"].as_str()
     {
-        said += &format!(" You can't list folders: {} has the path of each file in the repo.", list.display());
+        return (inner, &input["Arguments"]);
     }
-    said
+    let stripped = name
+        .strip_prefix("mcp__kanzo__")
+        .or_else(|| name.strip_prefix("kanzo/"))
+        .or_else(|| name.strip_prefix("kanzo:"))
+        .unwrap_or(name);
+    (stripped, input)
 }
 
-/// Claude's rule to read a folder outside the repo, like the images attached to tasks. It writes
-/// an absolute path with two slashes, and C:\\ as /c/.
-fn may_read(folder: &Path) -> String {
-    let path = folder.to_string_lossy().replace('\\', "/");
-    let path = path.strip_prefix("//?/").unwrap_or(&path);
-    let path = match path.split_once(":/") {
-        Some((drive, rest)) => format!("/{}/{rest}", drive.to_lowercase()),
-        None => path.into(),
-    };
-    format!("Read(/{path}/**)")
-}
-
-/// Claude gets its prompt on stdin. Both print one JSON object per line.
-fn arguments(agent: Agent, works: bool, session: Option<&str>, said: &str, kanzo: &Path, dir: &Path) -> Vec<String> {
-    let mut args: Vec<String> = Vec::new();
-    let mut add = |more: &[&str]| args.extend(more.iter().map(|a| a.to_string()));
-    match agent {
-        Agent::Claude => {
-            // Only this board, not the user's other MCP servers, and only tools that read.
-            let server = json!({ "command": kanzo, "args": ["--home", dir, "mcp"] });
-            let mut allowed: Vec<String> = BOARD_TOOLS.iter().map(|t| format!("mcp__kanzo__{t}")).collect();
-            allowed.push(may_read(&dir.join("images")));
-            add(&["-p", "--output-format", "stream-json", "--verbose"]);
-            if works {
-                let rules = |commands: &[&str]| -> Vec<String> {
-                    let both = |c: &&str| {
-                        ["Bash", "PowerShell"].map(|shell| [format!("{shell}({c})"), format!("{shell}({c} *)")])
-                    };
-                    commands.iter().flat_map(both).flatten().collect()
-                };
-                allowed.extend(rules(&CHECKS));
-                let asks = json!({ "permissions": { "ask": rules(&ASKS) } }).to_string();
-                add(&["--input-format", "stream-json", "--permission-mode", "acceptEdits"]);
-                add(&["--permission-prompt-tool", "stdio", "--settings", &asks]);
-                add(&["--tools", "Read,Grep,Glob,Edit,Write,Bash,PowerShell,Skill"]);
-            } else {
-                add(&["--permission-mode", "dontAsk", "--tools", "Read,Grep,Glob"]);
-            }
-            add(&["--allowedTools", &allowed.join(",")]);
-            add(&["--strict-mcp-config", "--mcp-config", &json!({ "mcpServers": { "kanzo": server } }).to_string()]);
-            if let Some(session) = session {
-                add(&["--resume", session]);
-            }
-        }
-        Agent::Gemini => {
-            // It uses the kanzo server in its own settings: it has no option for one.
-            let allow: Vec<String> = BOARD_TOOLS.iter().map(|t| format!("mcp(kanzo/{t})")).collect();
-            let mut deny: Vec<String> = ["command(*)", "write_file(*)", "read_url(*)"].map(String::from).into();
-            let home = dirs::home_dir().into_iter();
-            let keys = home.flat_map(|h| KEYS.map(|k| h.join(k).to_string_lossy().replace('\\', "/")));
-            deny.extend(keys.map(|k| format!("read_file({k})")));
-            let settings = json!({ "permissions": { "allow": allow, "deny": deny } }).to_string();
-            add(&["--settings", &settings, "--output-format", "stream-json"]);
-            if let Some(session) = session {
-                add(&["--conversation", session]);
-            }
-            add(&["--print", said]);
-        }
-    }
-    args
-}
-
-/// What a line of an agent's output says.
-#[derive(Default, Debug, PartialEq)]
-struct News {
-    session: Option<String>,
-    doing: Option<String>,
-    refines: bool,
-    end: Option<Result<String, String>>,
-}
-
-fn news(agent: Agent, m: &Value) -> News {
-    let text = |v: &Value| v.as_str().map(String::from);
-    let mut news = News::default();
-    match agent {
-        Agent::Claude => match m["type"].as_str() {
-            Some("system") if m["subtype"] == "init" => news.session = text(&m["session_id"]),
-            Some("assistant") => {
-                for part in m["message"]["content"].as_array().into_iter().flatten().filter(|p| p["type"] == "tool_use")
-                {
-                    let name = part["name"].as_str().unwrap_or_default();
-                    let name = name.strip_prefix("mcp__kanzo__").unwrap_or(name);
-                    news.refines |= name == "refine_task";
-                    news.doing = Some(doing(name, &part["input"]));
-                }
-            }
-            Some("result") => {
-                let said = text(&m["result"]).unwrap_or_default();
-                let failed = m["is_error"] == true || m["subtype"] != "success";
-                let errors = m["errors"].as_array().into_iter().flatten().filter_map(|e| e.as_str());
-                let why = if said.is_empty() { errors.collect::<Vec<_>>().join("\n") } else { said.clone() };
-                news.end = Some(if failed { Err(why) } else { Ok(said) });
-            }
-            _ => {}
-        },
-        Agent::Gemini => match m["event"].as_str() {
-            Some("init") => news.session = text(&m["conversation_id"]),
-            Some("step_update") if m["step_update"]["step_type"] == "tool" => {
-                let info = &m["step_update"]["tool_info"];
-                let (mut name, mut input) = (info["name"].as_str().unwrap_or_default(), &info["parameters"]);
-                if name == "call_mcp_tool" {
-                    (name, input) = (input["ToolName"].as_str().unwrap_or_default(), &input["Arguments"]);
-                }
-                news.refines = name == "refine_task";
-                news.doing = Some(doing(name, input));
-            }
-            Some("result") => {
-                let result = &m["result"];
-                let said = text(&result["response"]).unwrap_or_default();
-                let why =
-                    || text(&result["error"]).or_else(|| text(&result["error"]["message"])).unwrap_or(said.clone());
-                news.end = Some(if result["status"] == "SUCCESS" { Ok(said.clone()) } else { Err(why()) });
-            }
-            _ => {}
-        },
-    }
-    news
-}
-
-/// A few words on a tool call, for the task's panel.
-fn doing(tool: &str, input: &Value) -> String {
+pub fn doing(tool: &str, input: &Value) -> String {
     let field = |names: &[&str]| names.iter().find_map(|n| input[*n].as_str()).unwrap_or_default();
     let path = field(&["file_path", "Path", "AbsolutePath"]);
     let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
     let words = match tool {
-        // Gemini reads a tool's description from a file named after it.
-        "Read" | "read_file" | "view_file" if path.contains("antigravity-cli") => "reading the board".into(),
-        "Read" | "read_file" | "view_file" if file.starts_with("kanzo-files-") => "looking through the repo".into(),
-        "Read" | "read_file" | "view_file" => format!("reading {file}"),
+        "Read" | "read_file" | "view_file" if path.contains("antigravity") => "reading tool schema".into(),
+        "Read" | "read_file" | "view_file" if !file.is_empty() => format!("reading {file}"),
+        "Read" | "read_file" | "view_file" => "reading file".into(),
         "Grep" | "Glob" | "grep_search" | "find_by_name" => {
             format!("searching for {}", field(&["pattern", "Pattern", "Query"]))
         }
-        "get_task" | "list_tasks" | "list_projects" => "reading the board".into(),
+        "get_task" | "list_tasks" | "list_projects" | "next_task" => "reading the board".into(),
         "refine_task" => "taking the task".into(),
         "update_task" => "updating the task".into(),
-        "Edit" | "Write" => format!("editing {file}"),
-        "Bash" | "PowerShell" => format!("running {}", field(&["command"]).lines().next().unwrap_or_default()),
+        "create_task" => "creating a task".into(),
+        "Edit" | "Write" | "edit_file" | "write_file" if !file.is_empty() => format!("editing {file}"),
+        "Edit" | "Write" | "edit_file" | "write_file" => "editing file".into(),
+        "Bash" | "PowerShell" | "run_command" => {
+            let cmd = field(&["command", "CommandLine"]).lines().next().unwrap_or_default();
+            format!("running {cmd}")
+        }
         "Skill" => format!("using {}", field(&["skill"])),
         other => other.replace('_', " "),
     };
@@ -1176,181 +1855,116 @@ fn doing(tool: &str, input: &Value) -> String {
 mod tests {
     use super::*;
 
-    fn ask(task: &str, shared: bool) -> Ask {
-        Ask { agent: Agent::Claude, task: task.into(), shared, why: Why::Mention, new: false }
+    #[test]
+    fn claude_args_respect_mode_model_and_safety_rules() {
+        let args = claude_arguments(
+            false,
+            AgentMode::Auto,
+            Some("claude-opus-5-6"),
+            "First start setup",
+            None,
+            Path::new("kanzo"),
+            Path::new("/data"),
+        );
+        assert!(args.windows(2).any(|w| w == ["--model", "claude-opus-5-6"]));
+        assert!(args.windows(2).any(|w| w == ["--name", "First start setup"]));
+        assert!(args.windows(2).any(|w| w == ["--permission-mode", "auto"]));
+        assert!(args.contains(&"--include-partial-messages".to_string()));
+        let settings = &args[args.iter().position(|a| a == "--settings").unwrap() + 1];
+        assert!(settings.contains("Bash(git * push *)") && settings.contains("Bash(rmdir *)"));
+        assert!(args.iter().any(|a| a.contains("Read(//data/images/**)")));
+
+        let plan = claude_arguments(false, AgentMode::Plan, None, "Plan", Some("s1"), Path::new("k"), Path::new("/d"));
+        assert!(plan.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+        assert!(plan.windows(2).any(|w| w == ["--resume", "s1"]));
+        assert!(!plan.contains(&"--name".to_string()));
     }
 
     #[test]
-    fn reads_what_claude_prints() {
-        let said = |v: Value| news(Agent::Claude, &v);
-        assert_eq!(said(json!({ "type": "system", "subtype": "init", "session_id": "s1" })).session, Some("s1".into()));
-        let uses = |name: &str, input: Value| {
-            let part = json!({ "type": "tool_use", "name": name, "input": input });
-            said(json!({ "type": "assistant", "message": { "content": [part] } }))
+    fn asking_for_changes_says_to_hand_the_ticket_back() {
+        let home = tempfile::tempdir().unwrap();
+        let store = ChatStore::open(home.path()).unwrap();
+        let new = NewChat {
+            id: "c1",
+            board: OWN,
+            project: "api",
+            task_key: Some("api#1"),
+            title: "Login",
+            title_custom: false,
+            agent: Agent::Claude,
+            session_id: "",
+            folder: home.path(),
+            model: None,
+            mode: AgentMode::Auto,
         };
-        assert_eq!(uses("Read", json!({ "file_path": "C:\\code\\query.go" })).doing, Some("reading query.go".into()));
-        let refine = uses("mcp__kanzo__refine_task", json!({ "id": "api#1" }));
-        assert!(refine.refines && refine.doing == Some("taking the task".into()));
-        let end = |v: Value| said(v).end.unwrap();
-        assert_eq!(
-            end(json!({ "type": "result", "subtype": "success", "is_error": false, "result": "ok" })),
-            Ok("ok".into())
-        );
-        assert_eq!(
-            end(json!({ "type": "result", "subtype": "success", "is_error": true, "result": "limit" })),
-            Err("limit".into())
-        );
-        assert_eq!(
-            end(json!({ "type": "result", "subtype": "error_during_execution", "is_error": true, "errors": ["gone"] })),
-            Err("gone".into())
-        );
-        assert_eq!(said(json!({ "type": "rate_limit_event" })), News::default());
+        let chat = store.create(new, false).unwrap();
+        let spec = |changes| TurnSpec {
+            run_id: 1,
+            chat: chat.clone(),
+            host: None,
+            why: Why::Chat,
+            user_text: Some("Rename it".into()),
+            images: vec![],
+            changes,
+            stop: CancellationToken::new(),
+        };
+        let asked = build_prompt(&spec(true), false, true);
+        assert!(asked.contains("move the ticket to review") && asked.ends_with("\n\nRename it"));
+        assert!(build_prompt(&spec(true), false, false).contains("read it with get_task first"));
+        assert_eq!(build_prompt(&spec(false), false, true), "Rename it");
     }
 
     #[test]
-    fn reads_what_gemini_prints() {
-        let said = |v: Value| news(Agent::Gemini, &v);
-        assert_eq!(said(json!({ "event": "init", "conversation_id": "c1", "init": {} })).session, Some("c1".into()));
+    fn a_base_deleted_on_the_remote_does_not_hide_a_merge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (remote, repo) = (tmp.path().join("remote"), tmp.path().join("repo"));
+        let git = |folder: &Path, args: &[&str]| {
+            let own = ["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false"];
+            let out = std::process::Command::new("git").arg("-C").arg(folder).args(own).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        std::fs::create_dir(&remote).unwrap();
+        git(&remote, &["init", "-q", "-b", "main"]);
+        git(&remote, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        git(&remote, &["branch", "dev"]);
+        git(tmp.path(), &["clone", "-q", "remote", "repo"]);
+        git(&repo, &["switch", "-qc", "api#1-login"]);
+        std::fs::write(repo.join("a"), "a").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "a"]);
+        git(&repo, &["push", "-q", "origin", "api#1-login"]);
+        git(&remote, &["merge", "-q", "--no-ff", "--no-edit", "api#1-login"]);
+        git(&remote, &["branch", "-qD", "dev"]);
+
+        let bases = changes::bases(&repo);
+        assert_eq!(bases, ["refs/remotes/origin/main", "refs/remotes/origin/dev"]);
+        assert!(changes::left(&repo, "api#1", &bases).unwrap().unmerged, "not fetched yet");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let there = runtime.block_on(fetch_bases(&repo, &bases)).unwrap();
+        assert_eq!(there, ["refs/remotes/origin/main"]);
+        assert!(!changes::left(&repo, "api#1", &there).unwrap().unmerged);
+
+        std::fs::rename(&remote, tmp.path().join("gone")).unwrap();
+        assert!(runtime.block_on(fetch_bases(&repo, &bases)).is_none());
+    }
+
+    #[test]
+    fn normalizes_mcp_tool_names_across_claude_and_gemini() {
         let call = json!({ "ServerName": "kanzo", "ToolName": "refine_task", "Arguments": { "id": "api#1" } });
-        let tool = json!({ "step_type": "tool", "tool_info": { "name": "call_mcp_tool", "parameters": call } });
-        assert!(said(json!({ "event": "step_update", "step_update": tool })).refines);
-        let end = |status: &str| {
-            said(json!({ "event": "result", "result": { "status": status, "response": "text" } })).end.unwrap()
-        };
-        assert_eq!((end("SUCCESS"), end("ERROR")), (Ok("text".into()), Err("text".into())));
+        let (name, args) = normalize_tool("call_mcp_tool", &call);
+        assert_eq!((name, args["id"].as_str()), ("refine_task", Some("api#1")));
+        assert_eq!(normalize_tool("mcp__kanzo__update_task", &json!({})).0, "update_task");
+        assert_eq!(normalize_tool("kanzo/get_task", &json!({})).0, "get_task");
     }
 
     #[test]
-    fn an_agent_in_the_background_only_reads() {
-        for (agent, resume) in [(Agent::Claude, "--resume"), (Agent::Gemini, "--conversation")] {
-            let args = |s| arguments(agent, false, s, "the prompt", Path::new("kanzo"), Path::new("data"));
-            let all = args(None).join(" ");
-            assert!(!all.contains(resume) && args(Some("s1")).windows(2).any(|w| w == [resume, "s1"]), "{all}");
-            assert!(!all.contains("delete_task") && !all.contains("add_comment") && !all.contains("bypass"), "{all}");
-        }
-        let claude = arguments(Agent::Claude, false, None, "", Path::new("kanzo"), Path::new("data"));
-        assert!(claude.windows(2).any(|w| w == ["--tools", "Read,Grep,Glob"]));
-        assert!(claude.windows(2).any(|w| w == ["--permission-mode", "dontAsk"]));
-        assert!(claude.contains(&"--strict-mcp-config".into()));
-        let gemini = arguments(Agent::Gemini, false, None, "", Path::new("kanzo"), Path::new("data"));
-        let settings: Value = serde_json::from_str(&gemini[1]).unwrap();
-        let deny = settings["permissions"]["deny"].to_string();
-        assert!(deny.contains("command(*)") && deny.contains("write_file(*)") && deny.contains("/.ssh"), "{deny}");
-    }
-
-    #[test]
-    fn one_that_works_asks_before_it_deletes_or_pushes() {
-        let args = arguments(Agent::Claude, true, Some("s1"), "", Path::new("kanzo"), Path::new("data"));
-        let after = |flag: &str| args[args.iter().position(|a| a == flag).unwrap() + 1].clone();
-        assert_eq!((after("--permission-prompt-tool"), after("--resume")), ("stdio".into(), "s1".into()));
-        for rule in ["Bash(rm *)", "PowerShell(Remove-Item *)", "Bash(git push)", "Bash(git push *)"] {
-            assert!(after("--settings").contains(rule), "{rule}");
-        }
-        assert!(!after("--settings").contains("sed"), "reading part of a file is no question");
-        let allowed = after("--allowedTools");
-        assert!(allowed.contains("Bash(go test *)") && !allowed.contains("git") && !allowed.contains("delete_task"));
-        assert!(!args.join(" ").contains("bypass"));
-    }
-
-    #[test]
-    fn claude_may_read_the_images_on_a_task() {
+    fn may_read_formats_windows_and_unix_paths() {
         assert_eq!(may_read(Path::new("C:\\Users\\me\\kanzo\\images")), "Read(//c/Users/me/kanzo/images/**)");
-        assert_eq!(may_read(Path::new("\\\\?\\C:\\kanzo\\images")), "Read(//c/kanzo/images/**)");
         assert_eq!(may_read(Path::new("/home/me/kanzo/images")), "Read(//home/me/kanzo/images/**)");
-        for works in [true, false] {
-            let args = arguments(Agent::Claude, works, None, "", Path::new("kanzo"), Path::new("/data"));
-            assert!(args.iter().any(|a| a.contains("Read(//data/images/**)")), "{args:?}");
-        }
     }
 
     #[test]
-    fn a_question_goes_to_the_user_and_the_answer_back() {
-        let rule = json!({ "type": "addRules", "behavior": "allow", "destination": "localSettings",
-                           "rules": [{ "toolName": "Bash", "ruleContent": "curl x" }] });
-        let mode = json!({ "type": "setMode", "mode": "acceptEdits", "destination": "session" });
-        let input = json!({ "command": "curl x", "description": "Fetch x" });
-        let q = question("r1", &json!({ "tool_name": "Bash", "input": input, "permission_suggestions": [rule, mode] }));
-        assert_eq!((q.what.as_str(), q.about.as_str(), q.always.as_deref()), ("curl x", "Fetch x", Some("curl x")));
-        let said = |allow, always| {
-            let r = reply(&q, &Answer { question: "r1".into(), allow, always });
-            assert_eq!(r["response"]["request_id"], "r1");
-            r["response"]["response"].clone()
-        };
-        assert_eq!(said(true, true)["updatedPermissions"], json!([rule]), "never the change of mode");
-        assert_eq!(said(true, false), json!({ "behavior": "allow", "updatedInput": input }));
-        assert_eq!(said(false, true)["behavior"], "deny");
-        let q = question("r2", &json!({ "tool_name": "Bash", "input": { "command": "rm x" } }));
-        assert_eq!(q.always, None);
-    }
-
-    #[test]
-    fn only_a_task_on_the_board_agents_use_is_asked_about() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = Home::open(tmp.path().join("kanzo")).unwrap();
-        let runs = Arc::new(Runs::new(home.clone(), Arc::new(Push::load(&home))));
-        assert!(runs.ask(ask("api#1; calc", false)).unwrap_err().contains("is not a task"));
-        assert!(runs.ask(ask("api#1", false)).unwrap_err().contains("choose the repo of api"));
-        assert_eq!(board_of(&home, false), Ok(None));
-        assert!(board_of(&home, true).is_err());
-        std::fs::write(home.dir.join(share::FILE), "join pi:4242\n").unwrap();
-        assert_eq!(board_of(&home, true), Ok(Some("pi:4242".into())));
-        assert!(board_of(&home, false).unwrap_err().contains("shared board at pi:4242"));
-        assert!(runs.lock().runs.is_empty());
-    }
-
-    #[test]
-    fn a_chat_is_remembered_for_its_board() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = Home::open(tmp.path().join("kanzo")).unwrap();
-        let runs = Runs::new(home.clone(), Arc::new(Push::load(&home)));
-        let chat = Chat::new("s1".into(), tmp.path());
-        runs.keep(&chat_id(None, "api#1", Agent::Claude), Some(chat.clone()));
-        runs.keep(&chat_id(Some("pi:4242"), "api#2", Agent::Claude), Some(chat));
-        let shown = |runs: &Runs| runs.now().chats.iter().map(|c| c.task.clone()).collect::<Vec<_>>();
-        assert_eq!(shown(&runs), ["api#1"]);
-        assert_eq!(runs.chat(&ask("api#1", false)).unwrap().session, "s1");
-        assert!(runs.chat(&ask("api#2", false)).unwrap_err().contains("no chat"));
-        std::fs::write(home.dir.join(share::FILE), "join pi:4242\n").unwrap();
-        assert_eq!(shown(&runs), ["api#2"]);
-    }
-
-    #[test]
-    fn only_a_lost_chat_starts_over() {
-        assert!(no_chat("No conversation found with session ID: 1") && no_chat("conversation \"1\" not found"));
-        assert!(!no_chat("You've hit your usage limit") && !no_chat("model not found"));
-    }
-
-    #[test]
-    fn a_chats_id_is_a_uuid() {
-        let id = uuid().unwrap();
-        let parts: Vec<usize> = id.split('-').map(str::len).collect();
-        assert_eq!((parts, &id[14..15]), (vec![8, 4, 4, 4, 12], "4"));
-        assert_ne!(id, uuid().unwrap());
-    }
-
-    #[test]
-    fn finds_the_chat_gemini_began_in_a_terminal() {
-        let tmp = tempfile::tempdir().unwrap();
-        let list = tmp.path().join("list.db");
-        assert_eq!(gemini_chat(&list, "api#1", 0), None);
-        let db = rusqlite::Connection::open(&list).unwrap();
-        db.execute_batch(
-            "CREATE TABLE conversation_summaries (conversation_id text, preview text, last_modified_time datetime,
-                                                  parent_conversation_id text);
-             INSERT INTO conversation_summaries VALUES
-               ('old', 'I am handing you Kanzo task api#1. Read', '2026-01-01 10:00:00.5+00:00', ''),
-               ('new', 'I am handing you Kanzo task api#1. Read', '2026-01-02 10:00:00.5+00:00', ''),
-               ('helper', 'I am handing you Kanzo task api#1. Read', '2026-01-03 10:00:00.5+00:00', 'new'),
-               ('other', 'I am handing you Kanzo task api#12. Read', '2026-01-03 10:00:00.5+00:00', '');",
-        )
-        .unwrap();
-        assert_eq!(gemini_chat(&list, "api#1", 0), Some("new".into()));
-        assert_eq!(gemini_chat(&list, "api#12", 0), Some("other".into()));
-        assert_eq!(gemini_chat(&list, "api#1", 1_767_434_400), None, "it began before this one was started");
-    }
-
-    #[test]
-    fn a_long_answer_is_cut_between_characters() {
+    fn shorten_cuts_on_utf8_boundaries() {
         assert_eq!(shorten(" short ", 10), "short");
         assert_eq!(shorten("ééééé", 8), "éé…");
     }

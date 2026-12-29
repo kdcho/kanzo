@@ -29,6 +29,7 @@ const state = {
   board: null,
   changes: null,
   task: null,
+  chatId: null,
   dragging: null,
   dropped: false,
   layout: "",
@@ -188,6 +189,9 @@ const ICONS = {
   archive: '<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>',
   restore: '<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h2"/><path d="M20 8v11a2 2 0 0 1-2 2h-2"/><path d="m9 15 3-3 3 3"/><path d="M12 12v9"/>',
   share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 13.5 6.8 4M15.4 6.5l-6.8 4"/>',
+  arrowLeft: '<path d="M19 12H5m6 6-6-6 6-6"/>',
+  image: '<rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/>',
+  chevronDown: '<path d="m6 9 6 6 6-6"/>',
 };
 
 function icon(name, color) {
@@ -421,6 +425,8 @@ async function loadBoard() {
     $("#offline").hidden = true;
     render();
     paintRuns();
+    syncChatTitlesFromBoard();
+    if (state.chatId) loadChatTask();
     offerNotifications();
   } catch (e) {
     if (request !== boardRequest) return;
@@ -434,7 +440,10 @@ async function loadBoard() {
 
 // The shared board's projects start with @, as its slugs can be this computer's too.
 function updateHash() {
-  const hash = "#" + (state.on === "shared" ? "@" : "") + state.project + (state.task ? "/" + state.task : "");
+  const prefix = "#" + (state.on === "shared" ? "@" : "") + state.project;
+  const hash = state.chatId
+    ? prefix + "/chat/" + state.chatId + (state.task ? "/" + state.task : "")
+    : prefix + (state.task ? "/" + state.task : "");
   if (location.hash !== hash) history.replaceState(null, "", hash);
 }
 
@@ -442,12 +451,20 @@ function readHash() {
   let hash = location.hash.slice(1);
   try { hash = decodeURIComponent(hash); } catch {}
   const shared = hash.startsWith("@");
-  const [slug, task] = hash.slice(shared ? 1 : 0).split("/");
-  return { slug: slug || null, task: Number(task) || null, board: shared ? "shared" : "local" };
+  const parts = hash.slice(shared ? 1 : 0).split("/");
+  const slug = parts[0] || null;
+  if (parts[1] === "chat" && parts[2]) {
+    return { slug, chatId: parts[2], task: Number(parts[3]) || null, board: shared ? "shared" : "local" };
+  }
+  return { slug, chatId: null, task: Number(parts[1]) || null, board: shared ? "shared" : "local" };
 }
 
-function setProject(slug, board = state.on) {
+function setProject(slug, board = state.on, keepChat = false) {
   if (board === "shared" && !state.joined) board = "local";
+  if (!keepChat && state.chatId) {
+    state.chatId = null;
+    activeChatDetail = null;
+  }
   if (board !== state.on) {
     if (state.task) closeTask();
     // A project's menu acts on the board on screen, so it can't outlive it.
@@ -462,8 +479,10 @@ function setProject(slug, board = state.on) {
   localStorageSet("kanzo.project", (board === "shared" ? "@" : "") + slug);
   updateHash();
   state.layout = "";
+  syncMainVisibility();
   loadBoard();
   loadOther();
+  loadChatsList();
 }
 
 // The other board's projects, for the sidebar. Only a joined board has one.
@@ -484,33 +503,115 @@ async function loadOther() {
   if (state.board) renderNav();
 }
 
+function syncMainVisibility() {
+  const inChat = Boolean(state.chatId);
+  const head = $("main > header");
+  if (head) head.hidden = inChat;
+  $("#chat-view").hidden = !inChat;
+  if (inChat) {
+    $("#columns").hidden = true;
+    $("#list").hidden = true;
+  }
+}
+
 function render() {
+  syncMainVisibility();
   renderNav();
-  renderHeader();
-  renderColumns();
+  if (!state.chatId) {
+    renderHeader();
+    renderColumns();
+  } else {
+    renderColumns();
+    $("#columns").hidden = true;
+    $("#list").hidden = true;
+  }
+}
+
+function isProjectChatsFolded(board, slug) {
+  return localStorageGet(`kanzo.foldChats.${board}.${slug}`) === "1";
+}
+
+function toggleProjectChatsFold(board, slug) {
+  const next = !isProjectChatsFolded(board, slug);
+  localStorageSet(`kanzo.foldChats.${board}.${slug}`, next ? "1" : "0");
+  renderNav();
 }
 
 function renderNav() {
   // Redrawing would take the field away from someone renaming a project.
   if (renaming && document.contains(renaming.input)) return;
+  if (renamingChat && document.contains(renamingChat.input)) return;
   // Nor while dragging a project: it would cancel the drag.
   if (movingProject) return;
+  const agentBoard = state.joined ? "shared" : "local";
   const link = (board, slug, name, count, glyph) =>
     el("a", { href: "#" + (board === "shared" ? "@" : "") + slug, title: name, draggable: "false",
-              class: state.on === board && state.project === slug ? "active" : null,
-              onclick: (e) => { e.preventDefault(); setProject(slug, board); } },
+              class: !state.chatId && state.on === board && state.project === slug ? "active" : null,
+              onclick: (e) => { e.preventDefault(); setProject(slug, board, false); } },
       glyph,
       el("span", { class: "name" }, name),
       el("span", { class: "count" }, String(count)));
+
+  const chatRowsFor = (board, slug) => {
+    if (board !== agentBoard || !agents.length) return [];
+    return sidebarChats.filter((c) => !c.archived && c.project === slug && c.shared === (board === "shared"));
+  };
+
+  const renderChatRow = (board, c) => {
+    if (renamingChat && renamingChat.id === c.id) {
+      return el("div", { class: "item renaming" }, renamingChat.input);
+    }
+    const asks = c.run?.questions?.length > 0;
+    const running = c.run?.state === "running";
+    const failed = c.run?.state === "failed";
+    const indicator = asks
+      ? el("span", { class: "pulse", style: "background:#f5a524", title: tr("{0} asks you", AGENT_NAMES[c.agent]) })
+      : running ? el("span", { class: "pulse", style: "background:#2f9e44;animation:pulse 1.4s infinite", title: c.run.doing || tr("Working") })
+      : failed ? el("span", { class: "pulse", style: "background:var(--danger)", title: c.run.error || tr("Stopped") })
+      : el("span", { class: "agent-dot by-" + c.agent, title: AGENT_NAMES[c.agent] }, (AGENT_NAMES[c.agent] || "A")[0]);
+    const num = c.task_key ? "#" + c.task_key.split("#")[1] : null;
+    const href = "#" + (board === "shared" ? "@" : "") + c.project + "/chat/" + c.id;
+    return el("div", { class: "chat-item" + (state.chatId === c.id ? " active" : "") + (state.menu === "$chat:" + c.id ? " menu-open" : "") },
+      el("a", { href, title: c.title + (num ? ` (${c.task_key})` : ""), onclick: (e) => { e.preventDefault(); openChatView(c.id, board, c.project); } },
+        indicator,
+        el("span", { class: "chat-title" }, c.title),
+        num ? el("span", { class: "chat-key mono" }, num) : null),
+      el("button", { type: "button", class: "chat-more", title: tr("Chat options"), "aria-label": tr("Chat options"),
+                     onclick: (e) => { e.stopPropagation(); toggleChatMenu(c, e.currentTarget, board); } }, icon("more")));
+  };
+
   // The board on screen's projects can be changed from here; the other's once it is on screen.
   // One in the Archived group keeps its menu, for Restore, but is not dragged: the group has no order.
-  const item = (board, archived) => (p) => renaming && renaming.slug === p.slug && board === state.on
-    ? el("div", { class: "item renaming" }, icon("folder", projectColor(p.slug, board)), renaming.input)
-    : board !== state.on ? el("div", { class: "item" }, link(board, p.slug, p.name, p.open, icon("folder", projectColor(p.slug, board))))
-    : el("div", { class: "item" + (state.menu === p.slug ? " menu-open" : ""), draggable: !archived && "true", "data-slug": !archived && p.slug },
-    link(board, p.slug, p.name, p.open, icon("folder", projectColor(p.slug, board))),
-    el("button", { class: "more", title: tr("More"), "aria-label": tr("More for {0}", p.name), "aria-haspopup": "menu",
-                   onclick: (e) => toggleProjectMenu(p, e.currentTarget) }, icon("more")));
+  const item = (board, archived) => (p) => {
+    if (renaming && renaming.slug === p.slug && board === state.on) {
+      return el("div", { class: "item renaming" }, icon("folder", projectColor(p.slug, board)), renaming.input);
+    }
+    const pChats = archived ? [] : chatRowsFor(board, p.slug);
+    const hasFold = pChats.length > 0;
+    const folded = hasFold && isProjectChatsFolded(board, p.slug);
+    const canStartChat = !archived && board === agentBoard && agents.length > 0;
+    const foldBtn = hasFold
+      ? el("button", { type: "button", class: "fold-chats" + (folded ? " folded" : ""),
+                       title: folded ? tr("Show chats") : tr("Hide chats"),
+                       onclick: (e) => { e.stopPropagation(); toggleProjectChatsFold(board, p.slug); } }, icon("chevronDown"))
+      : null;
+    const newChatBtn = canStartChat
+      ? el("button", { type: "button", class: "new-chat", title: tr("New chat in {0}", p.name), "aria-label": tr("New chat in {0}", p.name),
+                       onclick: (e) => { e.stopPropagation(); startProjectChat(p.slug, board); } }, icon("plus"))
+      : null;
+    const row = board !== state.on
+      ? el("div", { class: "item" + (hasFold ? " has-fold" : "") }, foldBtn, link(board, p.slug, p.name, p.open, icon("folder", projectColor(p.slug, board))), newChatBtn)
+      : el("div", { class: "item" + (hasFold ? " has-fold" : "") + (state.menu === p.slug ? " menu-open" : ""), draggable: !archived && "true", "data-slug": !archived && p.slug },
+          foldBtn,
+          link(board, p.slug, p.name, p.open, icon("folder", projectColor(p.slug, board))),
+          newChatBtn,
+          el("button", { class: "more", title: tr("More"), "aria-label": tr("More for {0}", p.name), "aria-haspopup": "menu",
+                         onclick: (e) => toggleProjectMenu(p, e.currentTarget) }, icon("more")));
+    if (!hasFold) return row;
+    return el("div", { class: "project-group" },
+      row,
+      el("div", { class: "project-chats", hidden: folded }, ...pChats.map((c) => renderChatRow(board, c))));
+  };
   const all = (board, projects) => link(board, "all", tr("All projects"), projects.reduce((n, p) => n + p.open, 0), icon("board"));
   // An Archived group is closed on each page load; a redraw keeps it as the user left it.
   const opened = new Set([...$("#nav").querySelectorAll("details.archived[open]")].map((d) => d.dataset.board));
@@ -518,7 +619,7 @@ function renderNav() {
   const list = (board, projects) => {
     const archived = projects.filter(outOfSight);
     return [
-      ...projects.filter((p) => !outOfSight(p)).map(item(board)),
+      ...projects.filter((p) => !outOfSight(p)).flatMap(item(board)),
       ...(archived.length ? [el("details", { class: "archived", "data-board": board, open: opened.has(board) },
         el("summary", { title: tr("Archived") }, el("span", { class: "name" }, tr("Archived"))), ...archived.map(item(board, true)))] : []),
     ];
@@ -583,9 +684,16 @@ function toggleProjectMenu(p, button) {
     icon(archived ? "restore" : "archive"), archived ? tr("Restore") : tr("Archive"));
   const remove = el("button", { class: "danger", onclick: () => { closeMenu(); deleteProject(p); } },
     icon("trash"), tr("Delete project"));
+  const workfolder = agents.length
+    ? el("button", { onclick: () => { closeMenu(); chooseRepo(p.slug); } },
+        icon("folder"), folders[p.slug] ? tr("Workfolder: {0}", folderName(folders[p.slug])) : tr("Choose workfolder…"))
+    : null;
+  const newChat = agents.length && state.on === (state.joined ? "shared" : "local")
+    ? el("button", { onclick: () => { closeMenu(); startProjectChat(p.slug, state.on); } }, icon("comment"), tr("New chat"))
+    : null;
   const menu = el("div", { class: "menu", role: "menu", tabindex: "-1" },
     el("div", { class: "label" }, tr("Color")), swatches, el("div", { class: "label" }, tr("Repos")), repos,
-    el("div", { class: "sep" }), rename, archive, remove);
+    el("div", { class: "sep" }), newChat, workfolder, rename, archive, remove);
   document.body.append(menu);
   const r = button.getBoundingClientRect();
   const below = r.bottom + 4 + menu.offsetHeight <= innerHeight;
@@ -705,10 +813,10 @@ function closeMenu() {
 
 // A click on a menu's own button is left to toggle it.
 document.addEventListener("mousedown", (e) => {
-  if (!e.target.closest(".menu, .nav .more, #settings, #network, #network-menu, .project-pick, .hand")) closeMenu();
+  if (!e.target.closest(".menu, .nav .more, .chat-more, #chat-more-btn, #settings, #network, #network-menu, .project-pick, .hand")) closeMenu();
 });
 document.addEventListener("mousedown", (e) => {
-  if (state.task && e.button === 0 && !e.target.closest("#panel, .card, .menu, .search-dialog")) closeTask();
+  if (state.task && e.button === 0 && !e.target.closest("#panel, .card, .menu, .search-dialog, #chat-ticket-btn")) closeTask();
 });
 window.addEventListener("resize", closeMenu);
 window.addEventListener("blur", closeMenu);
@@ -1296,7 +1404,7 @@ function showZones(t) {
   };
   col.append(el("div", { class: "zones" },
     ...agentsFor(key(t)).map(({ agent, last, resumes }) => zone("agent" + (last ? " last" : ""), "terminal", tr("Start with {0}", AGENT_NAMES[agent]),
-      agent === "claude" ? (resumes ? tr("Continues its chat") : tr("In a new chat")) : (resumes ? tr("Continues its chat in a terminal") : tr("In a terminal")), () => handTo(agent, key(t), "todo"))),
+      resumes ? tr("Continues its chat") : tr("In a new chat"), () => handTo(agent, key(t), "todo"))),
     zone("", "arrow", tr("Move to todo"), tr("Starts nothing"), null)));
 }
 
@@ -1543,6 +1651,7 @@ async function refreshTask() {
     thumb(i.file, async () => {
       try { await api("DELETE", `/images/${i.id}`); refreshTask(); } catch (err) { toast(err.message); }
     })));
+  // Newest first, under the box they are written in.
   $("#p-comments").replaceChildren(...comments.map((c) => {
     const body = el("div", { class: "md" });
     body.innerHTML = markdown(c.body);
@@ -1559,7 +1668,7 @@ async function refreshTask() {
                        onclick: () => deleteComment(c) }, icon("trash"))),
       c.body ? el("div", { class: "said" }, body) : null,
       attached.length ? el("div", { class: "thumbs" }, attached.map((i) => thumb(i.file))) : null);
-  }));
+  }).reverse());
   paintRuns();
 }
 
@@ -1662,22 +1771,859 @@ async function deleteComment(c) {
   } catch (err) { toast(err.message); }
 }
 
-// The agents this computer can open a terminal with, and each project's folder here. None for a
-// guest, whose click would open one on the board's computer, or on a system Kanzo can't do it on.
-let agents = [], folders = {};
+// The agents this computer can run, their models/defaults, and each project's folder here.
+let agents = [], folders = {}, agentDefaults = {}, agentModels = {};
+let sidebarChats = [], activeChatDetail = null, renamingChat = null, chatStream = null;
+let chatPending = [], chatSending = false, chatDiffOpen = false;
+const chatDrafts = new Map();
 const AGENT_NAMES = { claude: "Claude", gemini: "Gemini" };
-const folderName = (path) => path.split(/[\\/]/).filter(Boolean).pop() || path;
+const folderName = (path) => (path || "").split(/[\\/]/).filter(Boolean).pop() || path || "";
+
+function populateModelSelect(select, agent, selectedValue) {
+  const list = agentModels[agent] || [];
+  const opts = [...list];
+  if (selectedValue && !opts.some((m) => m.id === selectedValue)) {
+    opts.push({ id: selectedValue, name: selectedValue });
+  }
+  if (!opts.length) opts.push({ id: "", name: tr("Default") });
+  select.replaceChildren(...opts.map((m) => el("option", { value: m.id }, m.name)));
+  select.value = selectedValue && opts.some((m) => m.id === selectedValue) ? selectedValue : (opts[0]?.id || "");
+}
 
 async function loadAgents() {
   try {
     const offer = await api("GET", "/agents", null, "local");
     agents = offer.agents || [];
     folders = offer.folders || {};
+    agentDefaults = offer.defaults || {};
+    agentModels = offer.models || {};
   } catch { agents = []; }
   document.documentElement.classList.toggle("can-hand", agents.length > 0);
-  if (agents.length) $("#p-comment").placeholder = tr("Add a comment, or ask @claude or @gemini");
+  $("#settings-agents-tab").hidden = !agents.length;
+  if (agents.length) {
+    $("#p-comment").placeholder = tr("Add a comment, or ask @claude or @gemini");
+    renderAgentSettings();
+    connectChatStream();
+    loadChatsList();
+  }
   loadRuns();
 }
+
+function renderAgentSettings() {
+  for (const a of ["gemini", "claude"]) {
+    const has = agents.includes(a);
+    $(`#settings-${a}-mode-row`).hidden = !has;
+    $(`#settings-${a}-model-row`).hidden = !has;
+    if (!has) continue;
+    const pref = agentDefaults[a] || { mode: "auto", model: "" };
+    $(`#settings-mode-${a}`).value = pref.mode || "auto";
+    populateModelSelect($(`#settings-model-${a}`), a, pref.model || "");
+  }
+  renderSettingsFolders();
+}
+
+function renderSettingsFolders() {
+  const box = $("#settings-project-folders");
+  if (!box) return;
+  const agentBoard = state.joined ? "shared" : "local";
+  const projects = projectsOf(agentBoard).filter((p) => !outOfSight(p));
+  if (!projects.length) {
+    box.replaceChildren(el("p", {}, tr("No active projects yet.")));
+    return;
+  }
+  box.replaceChildren(...projects.map((p) => {
+    const mapped = folders[p.slug];
+    return el("div", { class: "setting" },
+      el("span", { class: "text" }, p.name, el("span", { class: "mono" }, mapped || tr("No workfolder chosen"))),
+      el("button", { type: "button", class: "btn", onclick: () => chooseRepo(p.slug, () => renderSettingsFolders()) },
+        mapped ? tr("Change…") : tr("Choose…")));
+  }));
+}
+
+async function loadChatsList() {
+  if (!agents.length) return;
+  const shared = Boolean(state.joined);
+  try {
+    const res = await api("GET", `/chats?shared=${shared}`, null, "local");
+    sidebarChats = res.chats || [];
+    if (state.board) renderNav();
+  } catch {}
+}
+
+let lastSyncedTitles = "";
+async function syncChatTitlesFromBoard() {
+  if (!agents.length || !state.board) return;
+  const agentBoard = state.joined ? "shared" : "local";
+  if (state.on !== agentBoard) return;
+  const titles = {};
+  let count = 0;
+  for (const t of state.board.tasks || []) {
+    const k = key(t);
+    const hit = sidebarChats.find((c) => c.task_key === k && !c.title_custom && c.title !== t.title);
+    if (hit) {
+      titles[k] = t.title;
+      count++;
+    }
+  }
+  if (!count) return;
+  const sig = JSON.stringify(titles);
+  if (sig === lastSyncedTitles) return;
+  lastSyncedTitles = sig;
+  try {
+    await api("POST", "/chats/titles", { shared: state.on === "shared", titles }, "local");
+    await loadChatsList();
+    if (activeChatDetail && titles[activeChatDetail.chat.task_key]) {
+      activeChatDetail.chat.title = titles[activeChatDetail.chat.task_key];
+      $("#chat-title").textContent = activeChatDetail.chat.title;
+    }
+  } catch {}
+}
+
+function connectChatStream() {
+  if (chatStream || !agents.length || typeof EventSource === "undefined") return;
+  chatStream = new EventSource("./api/chats/stream");
+  chatStream.onmessage = (e) => {
+    let ev;
+    try { ev = JSON.parse(e.data); } catch { return; }
+    handleChatStreamEvent(ev);
+  };
+  chatStream.onerror = () => {
+    // Browser EventSource reconnects automatically; refresh active state on hiccup.
+  };
+}
+
+function isChatScrolledNearBottom() {
+  const sc = $("#chat-scroll");
+  return sc.scrollHeight - sc.scrollTop - sc.clientHeight < 120;
+}
+
+function scrollChatToBottom(force = false) {
+  const sc = $("#chat-scroll");
+  if (force || isChatScrolledNearBottom()) {
+    sc.scrollTop = sc.scrollHeight;
+  }
+}
+
+function handleChatStreamEvent(ev) {
+  if (ev.type === "models_updated") {
+    loadAgents();
+    return;
+  }
+  if (ev.type === "chat_created" || ev.type === "chat_updated" || ev.type === "chat_deleted") {
+    loadChatsList();
+    if (state.chatId && ev.chat_id === state.chatId && ev.type === "chat_deleted") {
+      closeChatView();
+    }
+    return;
+  }
+  if (ev.type === "title") {
+    const item = sidebarChats.find((c) => c.id === ev.chat_id);
+    if (item && !item.title_custom) { item.title = ev.title; if (state.board) renderNav(); }
+    if (activeChatDetail && activeChatDetail.chat.id === ev.chat_id && !activeChatDetail.chat.title_custom) {
+      activeChatDetail.chat.title = ev.title;
+      $("#chat-title").textContent = ev.title;
+    }
+    return;
+  }
+  if (ev.type === "run_started") {
+    loadChatsList();
+    loadRuns();
+    if (state.chatId === ev.chat_id) refreshActiveChat(false);
+    return;
+  }
+  if (state.chatId === ev.chat_id && activeChatDetail) {
+    const nearBottom = isChatScrolledNearBottom();
+    if (!activeChatDetail.run) {
+      activeChatDetail.run = {
+        id: ev.run_id || 0,
+        chat_id: ev.chat_id,
+        agent: activeChatDetail.chat.agent,
+        state: "running",
+        doing: tr("starting"),
+        streaming_body: "",
+        streaming_steps: [],
+        questions: [],
+        seconds: 0,
+      };
+    }
+    if (ev.type === "delta") {
+      activeChatDetail.run.streaming_body = (activeChatDetail.run.streaming_body || "") + (ev.text || "");
+      paintChatLive();
+      if (nearBottom) scrollChatToBottom(true);
+      return;
+    }
+    if (ev.type === "step" && ev.step) {
+      const list = activeChatDetail.run.streaming_steps || [];
+      const idx = list.findIndex((s) => s.id === ev.step.id);
+      if (idx >= 0) list[idx] = ev.step;
+      else list.push(ev.step);
+      activeChatDetail.run.streaming_steps = list;
+      activeChatDetail.run.doing = ev.step.label;
+      paintChatLive();
+      if (nearBottom) scrollChatToBottom(true);
+      return;
+    }
+    if (ev.type === "question" && ev.question) {
+      const qs = activeChatDetail.run.questions || [];
+      qs.push(ev.question);
+      activeChatDetail.run.questions = qs;
+      paintChatLive();
+      scrollChatToBottom(true);
+      loadChatsList();
+      loadRuns();
+      return;
+    }
+  }
+  if (ev.type === "question") {
+    loadChatsList();
+    loadRuns();
+    return;
+  }
+  if (ev.type === "done" || ev.type === "error" || ev.type === "stopped" || ev.type === "message_posted") {
+    loadChatsList();
+    loadRuns();
+    loadBoard();
+    if (state.task) refreshTask();
+    if (state.chatId === ev.chat_id) refreshActiveChat(true);
+  }
+}
+
+async function startProjectChat(project, board = state.on) {
+  const shared = board === "shared";
+  if (!folders[project]) {
+    return chooseRepo(project, () => startProjectChat(project, board));
+  }
+  const preferredAgent = agents.includes("gemini") ? "gemini" : agents[0];
+  try {
+    const detail = await api("POST", "/chats", { project, shared, agent: preferredAgent, new: true }, "local");
+    await loadChatsList();
+    await openChatView(detail.chat.id, board, project, detail);
+    $("#chat-input").focus();
+  } catch (e) { toast(e.message); }
+}
+
+async function openChatView(chatId, board = state.on, project = state.project, preloaded = null) {
+  if (board !== state.on || (project && project !== state.project)) {
+    state.chatId = chatId;
+    setProject(project || state.project, board, true);
+  } else {
+    state.chatId = chatId;
+    updateHash();
+    syncMainVisibility();
+    if (state.board) renderNav();
+  }
+  chatDiffOpen = false;
+  $("#chat-diff-box").hidden = true;
+  $("#chat-input").value = chatDrafts.get(chatId) || "";
+  chatPending = [];
+  renderChatPending();
+  fit($("#chat-input"));
+  if (preloaded && preloaded.chat?.id === chatId) {
+    activeChatDetail = preloaded;
+    paintChatDetail(true);
+  } else {
+    await refreshActiveChat(true);
+  }
+}
+
+function closeChatView() {
+  if (!state.chatId) return;
+  state.chatId = null;
+  activeChatDetail = null;
+  updateHash();
+  syncMainVisibility();
+  if (state.board) render();
+}
+
+async function refreshActiveChat(scrollBottom = false) {
+  const id = state.chatId;
+  if (!id) return;
+  try {
+    const detail = await api("GET", `/chats/${encodeURIComponent(id)}`, null, "local");
+    if (state.chatId !== id) return;
+    activeChatDetail = detail;
+    paintChatDetail(scrollBottom);
+  } catch (e) {
+    if (state.chatId === id) {
+      toast(e.message);
+      closeChatView();
+    }
+  }
+}
+
+function paintChatDetail(scrollBottom = false) {
+  if (!activeChatDetail) return;
+  const { chat, messages, changes: diffFiles = [] } = activeChatDetail;
+  const proj = projectsOf(state.on).find((p) => p.slug === chat.project);
+  $("#chat-project-name").textContent = proj ? proj.name : chat.project;
+  $("#chat-title").textContent = chat.title;
+
+  const ticketBtn = $("#chat-ticket-btn");
+  if (chat.task_key) {
+    const num = Number(chat.task_key.split("#")[1]);
+    ticketBtn.hidden = false;
+    ticketBtn.replaceChildren(icon("board"), el("span", { class: "mono" }, "#" + num));
+    ticketBtn.title = tr("View ticket {0}", chat.task_key);
+    ticketBtn.onclick = () => {
+      if (state.task === num) closeTask();
+      else openTask(num);
+    };
+  } else {
+    ticketBtn.hidden = true;
+  }
+
+  $("#chat-repo-label").textContent = folderName(chat.folder);
+  $("#chat-repo-btn").title = `${chat.folder} — ${tr("Click to open in VS Code")}`;
+
+  const diffBtn = $("#chat-diff-btn");
+  if (diffFiles.length) {
+    diffBtn.hidden = false;
+    diffBtn.classList.add("has-changes");
+    diffBtn.replaceChildren(icon("code"), diffFiles.length === 1 ? tr("1 file changed") : tr("{0} files changed", diffFiles.length));
+    if (chatDiffOpen) renderChatDiffDrawer();
+  } else {
+    diffBtn.hidden = true;
+    $("#chat-diff-box").hidden = true;
+  }
+
+  // Controls bar: agent, model, mode
+  const agentSel = $("#chat-agent");
+  agentSel.replaceChildren(...agents.map((a) => el("option", { value: a }, AGENT_NAMES[a] || a)));
+  agentSel.value = chat.agent;
+  const defaultModel = agentDefaults[chat.agent]?.model || "";
+  populateModelSelect($("#chat-model"), chat.agent, chat.model || defaultModel);
+  $("#chat-mode").value = chat.mode || "auto";
+
+  // Messages transcript
+  const container = $("#chat-messages");
+  if (!messages.length && !activeChatDetail.run) {
+    const starters = chat.task_key
+      ? [
+          { label: tr("Work on {0}", chat.task_key), send: () => triggerTicketTurn(chat, "work") },
+          { label: tr("Create a plan first"), send: () => sendQuickChatPrompt(tr("Read ticket {0} with get_task and propose a step-by-step plan before making edits.", chat.task_key), "plan") },
+          { label: tr("Refine ticket"), send: () => triggerTicketTurn(chat, "refine") },
+        ]
+      : [
+          { label: tr("Summarize recent changes"), send: () => sendQuickChatPrompt("Summarize the recent git commits and current status of this repository.") },
+          { label: tr("Pick next ticket"), send: () => sendQuickChatPrompt(`Check the open todo tasks for project ${chat.project} using list_tasks and recommend what to tackle next.`) },
+        ];
+    container.replaceChildren(
+      el("div", { class: "chat-empty" },
+        el("h2", {}, chat.title),
+        el("p", {}, tr("Workfolder: {0}", chat.folder)),
+        el("div", { class: "starters" }, ...starters.map((s) =>
+          el("button", { type: "button", class: "starter", onclick: s.send }, s.label)))));
+  } else {
+    container.replaceChildren(...messages.map((m) => renderChatMessage(chat, m)));
+  }
+
+  paintChatLive();
+  loadChatTask();
+  if (scrollBottom) scrollChatToBottom(true);
+}
+
+function renderStepsDisclosure(steps, isLive) {
+  if (!steps || !steps.length) return null;
+  const last = steps[steps.length - 1];
+  const summaryLabel = isLive
+    ? `${last.label} (${plural(steps.length, "step")})`
+    : `${plural(steps.length, "step")} · ${steps.slice(0, 3).map((s) => s.label).join(", ")}${steps.length > 3 ? "…" : ""}`;
+  return el("details", { class: "chat-steps", open: isLive ? "" : null },
+    el("summary", {}, icon("terminal"), el("span", {}, summaryLabel)),
+    el("div", { class: "step-list" }, ...steps.map((s) =>
+      el("div", { class: "step-row " + (s.status || "completed") },
+        el("span", { class: "step-dot" }),
+        el("span", {}, s.label)))));
+}
+
+function renderChatMessage(chat, m) {
+  if (m.role === "system") {
+    const sys = el("div", { class: "chat-sys md" });
+    sys.innerHTML = markdown(m.body);
+    return sys;
+  }
+  const mine = m.role === "user" || m.author === "me";
+  const by = mine ? { id: "me", name: tr("You") } : writer(m.author);
+  const body = el("div", { class: "md" });
+  body.innerHTML = markdown(m.body || "");
+  markMentions(body);
+
+  const actions = !mine ? el("div", { class: "msg-actions" },
+    el("button", { type: "button", class: "msg-btn", title: tr("Copy response"), onclick: () => copyKey(m.body) },
+      icon("copy"), tr("Copy")),
+    chat.task_key ? el("button", {
+      type: "button",
+      class: "msg-btn" + (m.posted_to_task ? " posted" : ""),
+      disabled: m.posted_to_task,
+      title: m.posted_to_task ? tr("Posted to {0}", chat.task_key) : tr("Post as comment on {0}", chat.task_key),
+      onclick: () => postMessageToTicket(chat.id, m.id),
+    }, icon(m.posted_to_task ? "check" : "comment"), m.posted_to_task ? tr("Posted") : tr("Post to ticket")) : null
+  ) : null;
+
+  return el("div", { class: `comment by-${by.id}` + (mine ? " mine" : ""), "data-msg": m.id },
+    avatar(by),
+    el("div", { class: "who" }, el("b", {}, by.name), timeEl(m.created_at), actions),
+    !mine ? renderStepsDisclosure(m.steps, false) : null,
+    m.body ? el("div", { class: "said" }, body) : null,
+    m.images?.length ? el("div", { class: "thumbs" }, m.images.map((f) => localThumb(f))) : null);
+}
+
+function paintChatLive() {
+  const box = $("#chat-live");
+  const run = activeChatDetail?.run;
+  const running = run && run.state === "running";
+  $("#chat-stop").hidden = !running;
+  $("#chat-send").hidden = Boolean(running);
+  paintReview();
+  if (!run) {
+    box.replaceChildren();
+    return;
+  }
+  const by = writer(run.agent);
+  if (run.state === "failed") {
+    const retry = () => {
+      const chat = activeChatDetail.chat;
+      if (chat.task_key && run.why && run.why !== "chat") {
+        triggerTicketTurn(chat, run.why);
+        return;
+      }
+      const lastUser = [...(activeChatDetail.messages || [])].reverse().find((m) => m.role === "user" && m.body);
+      if (lastUser) sendQuickChatPrompt(lastUser.body);
+      else if (chat.task_key) triggerTicketTurn(chat, "refine");
+    };
+    box.replaceChildren(
+      el("div", { class: "run failed by-" + by.id },
+        avatar(by),
+        el("span", { class: "says" }, el("b", {}, by.name), " ", run.error || tr("Run failed")),
+        el("button", { type: "button", class: "btn primary", onclick: retry }, tr("Try again")),
+        el("button", { type: "button", class: "btn", onclick: () => stopChatRun(activeChatDetail.chat.id) }, tr("Dismiss"))));
+    return;
+  }
+  const bodyNode = run.streaming_body
+    ? (() => { const d = el("div", { class: "md" }); d.innerHTML = markdown(run.streaming_body); return el("div", { class: "said" }, d); })()
+    : null;
+  const qCards = (run.questions || []).map((q) => chatQuestionBox(activeChatDetail.chat.id, run.agent, q));
+  box.replaceChildren(
+    el("div", { class: `comment by-${by.id}` },
+      avatar(by),
+      el("div", { class: "who" },
+        el("b", {}, by.name),
+        el("span", { class: "pulse", style: "background:#2f9e44;animation:pulse 1.4s infinite" }),
+        el("span", {}, run.questions?.length ? tr("waits for your answer") : (run.doing || tr("thinking…")))),
+      renderStepsDisclosure(run.streaming_steps, true),
+      bodyNode,
+      ...(qCards.length ? [el("div", { class: "asking by-" + by.id }, ...qCards)] : [])));
+}
+
+function chatQuestionBox(chatId, agent, q) {
+  const title = {
+    Bash: "wants to run", PowerShell: "wants to run", run_command: "wants to run",
+    Edit: "wants to edit", edit_file: "wants to edit",
+    Write: "wants to write", write_file: "wants to write",
+    Read: "wants to read", read_file: "wants to read",
+  }[q.tool];
+  const answer = (allow, always = false) => async (e) => {
+    e.currentTarget.closest(".question").querySelectorAll("button").forEach((b) => { b.disabled = true; });
+    try {
+      await api("POST", `/chats/${encodeURIComponent(chatId)}/answer`, { question: q.id, allow, always }, "local");
+      if (activeChatDetail?.run) {
+        activeChatDetail.run.questions = (activeChatDetail.run.questions || []).filter((x) => x.id !== q.id);
+        paintChatLive();
+      }
+    } catch (err) { toast(err.message); }
+    loadChatsList();
+    loadRuns();
+  };
+  const button = (label, cls, onclick, hint) => el("button", { type: "button", class: "btn " + cls, title: hint || null, onclick }, label);
+  return el("div", { class: "question", role: "group", "aria-label": tr("{0} asks you", AGENT_NAMES[agent]) },
+    el("div", { class: "asks" }, el("b", {}, AGENT_NAMES[agent]), " ", title ? tr(title) : tr("wants to use {0}", q.tool)),
+    el("pre", {}, q.what), q.about ? el("div", { class: "about" }, q.about) : null,
+    el("div", { class: "answers" }, button(tr("Allow"), "primary", answer(true)),
+      q.always ? button(tr("Always allow"), "", answer(true, true), tr("Allows this in this session/repo: {0}", q.always)) : null,
+      button(tr("Deny"), "", answer(false))));
+}
+
+async function postMessageToTicket(chatId, messageId) {
+  try {
+    await api("POST", `/chats/${encodeURIComponent(chatId)}/post-comment`, { message_id: messageId }, "local");
+    toast(tr("Posted to ticket"));
+    await refreshActiveChat(false);
+    if (state.task) refreshTask();
+    loadBoard();
+  } catch (e) { toast(e.message); }
+}
+
+async function stopChatRun(chatId) {
+  try { await api("POST", `/chats/${encodeURIComponent(chatId)}/stop`, null, "local"); } catch (e) { toast(e.message); }
+  setTimeout(() => { refreshActiveChat(false); loadChatsList(); loadRuns(); }, 250);
+}
+
+async function triggerTicketTurn(chat, why) {
+  try {
+    const detail = await api("POST", "/chats", {
+      project: chat.project,
+      shared: chat.shared,
+      task_key: chat.task_key,
+      agent: chat.agent,
+      model: $("#chat-model").value || null,
+      mode: $("#chat-mode").value || chat.mode,
+      why,
+    }, "local");
+    activeChatDetail = detail;
+    paintChatDetail(true);
+    loadChatsList();
+    loadRuns();
+  } catch (e) { toast(e.message); }
+}
+
+async function sendQuickChatPrompt(text, modeOverride = null) {
+  if (!activeChatDetail) return;
+  if (modeOverride) $("#chat-mode").value = modeOverride;
+  $("#chat-input").value = text;
+  $("#chat-send").disabled = false;
+  $("#chat-form").requestSubmit();
+}
+
+function localThumb(file, onRemove) {
+  const url = `./images/${file}`;
+  return el("div", { class: "thumb" },
+    el("a", { href: url, target: "_blank", rel: "noopener" }, el("img", { src: url, alt: tr("Attached image") })),
+    onRemove ? el("button", { type: "button", class: "remove-image", title: tr("Remove image"), "aria-label": tr("Remove image"), onclick: onRemove }, icon("close")) : null);
+}
+
+function renderChatPending() {
+  $("#chat-pending").replaceChildren(...chatPending.map((file, i) => localThumb(file, () => { chatPending.splice(i, 1); renderChatPending(); })));
+  $("#chat-send").disabled = !$("#chat-input").value.trim() && !chatPending.length;
+}
+
+async function attachChatImages(files) {
+  for (const image of files) {
+    try {
+      const saved = await api("POST", "/images", image, "local");
+      chatPending.push(saved.file);
+      renderChatPending();
+    } catch (e) { toast(e.message); }
+  }
+}
+
+function renderChatDiffDrawer() {
+  const box = $("#chat-diff-box");
+  if (!activeChatDetail || !activeChatDetail.changes?.length || !chatDiffOpen) {
+    box.hidden = true;
+    return;
+  }
+  const target = activeChatDetail.chat.task_key || `chat:${activeChatDetail.chat.id}`;
+  box.hidden = false;
+  box.replaceChildren(changesBox({ task: target, files: activeChatDetail.changes }));
+}
+
+function toggleChatMenu(c, button, board = state.on) {
+  const menuKey = "$chat:" + c.id;
+  if (!toggleMenu(menuKey)) return;
+  button.closest(".chat-item")?.classList.add("menu-open");
+  const item = (ic, label, onclick, cls = "") => el("button", { type: "button", class: cls, onclick: () => { closeMenu(); onclick(); } }, icon(ic), label);
+  const menu = el("div", { class: "menu", role: "menu", tabindex: "-1" },
+    c.task_key ? item("board", tr("Open ticket {0}", c.task_key), () => {
+      const num = Number(c.task_key.split("#")[1]);
+      if (state.on !== board || state.project !== c.project) setProject(c.project, board, Boolean(state.chatId));
+      openTask(num);
+    }) : null,
+    item("rename", tr("Rename chat"), () => startChatRename(c)),
+    item("plus", tr("New chat in {0}", c.project), () => startProjectChat(c.project, board)),
+    item("archive", tr("Archive chat"), async () => {
+      try {
+        await api("PATCH", `/chats/${encodeURIComponent(c.id)}`, { archived: true }, "local");
+        if (state.chatId === c.id) closeChatView();
+        loadChatsList();
+      } catch (e) { toast(e.message); }
+    }),
+    item("trash", tr("Delete chat"), async () => {
+      if (!(await ask(tr("Delete chat \"{0}\"? Its message history in Kanzo will be removed.", c.title)))) return;
+      try {
+        await api("DELETE", `/chats/${encodeURIComponent(c.id)}`, null, "local");
+        if (state.chatId === c.id) closeChatView();
+        loadChatsList();
+      } catch (e) { toast(e.message); }
+    }, "danger"));
+  document.body.append(menu);
+  const r = button.getBoundingClientRect();
+  const below = r.bottom + 4 + menu.offsetHeight <= innerHeight;
+  menu.style.top = `${below ? r.bottom + 4 : Math.max(8, r.top - 4 - menu.offsetHeight)}px`;
+  menu.style.left = `${Math.max(8, Math.min(r.left, innerWidth - menu.offsetWidth - 8))}px`;
+  menu.focus();
+}
+
+function startChatRename(c) {
+  const input = el("input", { class: "field", "aria-label": tr("Rename chat"), spellcheck: "false", autocomplete: "off" });
+  input.value = c.title;
+  renamingChat = { id: c.id, input };
+  let finished = false;
+  const finish = async (save) => {
+    if (finished) return;
+    finished = true;
+    const title = input.value.trim();
+    renamingChat = null;
+    if (save && title && title !== c.title) {
+      try {
+        await api("PATCH", `/chats/${encodeURIComponent(c.id)}`, { title }, "local");
+        if (activeChatDetail?.chat.id === c.id) {
+          activeChatDetail.chat.title = title;
+          activeChatDetail.chat.title_custom = true;
+          $("#chat-title").textContent = title;
+        }
+      } catch (e) { toast(e.message); }
+    }
+    await loadChatsList();
+    if (state.board) renderNav();
+  };
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); finish(true); }
+    else if (e.key === "Escape") { e.stopPropagation(); finish(false); }
+  });
+  input.addEventListener("blur", () => finish(true));
+  if (state.board) renderNav();
+  input.focus();
+  input.select();
+}
+
+$("#chat-back").addEventListener("click", closeChatView);
+$("#chat-repo-btn").addEventListener("click", () => {
+  if (!activeChatDetail) return;
+  const target = activeChatDetail.chat.task_key || `chat:${activeChatDetail.chat.id}`;
+  openCode(target);
+});
+$("#chat-diff-btn").addEventListener("click", () => {
+  chatDiffOpen = !chatDiffOpen;
+  renderChatDiffDrawer();
+});
+$("#chat-more-btn").addEventListener("click", (e) => {
+  if (activeChatDetail) toggleChatMenu(activeChatDetail.chat, e.currentTarget, state.on);
+});
+$("#chat-view").addEventListener("click", async (e) => {
+  const link = e.target.closest('a[href^="file:///"]');
+  if (!link) return;
+  e.preventDefault();
+  try {
+    const path = decodeURIComponent(link.getAttribute("href").slice(7)).replace(/^\/([a-zA-Z]:)/, "$1");
+    await api("POST", "/open", { path }, "local");
+  } catch (err) { toast(err.message); }
+});
+
+$("#chat-agent").addEventListener("change", async (e) => {
+  const agent = e.target.value;
+  const defModel = agentDefaults[agent]?.model || "";
+  populateModelSelect($("#chat-model"), agent, defModel);
+  if (!activeChatDetail) return;
+  try {
+    const res = await api("PATCH", `/chats/${encodeURIComponent(activeChatDetail.chat.id)}`, {
+      agent,
+      model: $("#chat-model").value,
+    }, "local");
+    activeChatDetail.chat = res.chat;
+    loadChatsList();
+  } catch (err) { toast(err.message); }
+});
+$("#chat-model").addEventListener("change", async (e) => {
+  if (!activeChatDetail) return;
+  try {
+    const res = await api("PATCH", `/chats/${encodeURIComponent(activeChatDetail.chat.id)}`, { model: e.target.value }, "local");
+    activeChatDetail.chat = res.chat;
+  } catch (err) { toast(err.message); }
+});
+$("#chat-mode").addEventListener("change", async (e) => {
+  if (!activeChatDetail) return;
+  try {
+    const res = await api("PATCH", `/chats/${encodeURIComponent(activeChatDetail.chat.id)}`, { mode: e.target.value }, "local");
+    activeChatDetail.chat = res.chat;
+  } catch (err) { toast(err.message); }
+});
+$("#chat-attach").addEventListener("click", () => $("#chat-file-input").click());
+$("#chat-file-input").addEventListener("change", (e) => {
+  const files = [...(e.target.files || [])].filter((f) => f.type.startsWith("image/"));
+  e.target.value = "";
+  if (files.length) attachChatImages(files);
+});
+$("#chat-stop").addEventListener("click", () => { if (activeChatDetail) stopChatRun(activeChatDetail.chat.id); });
+
+$("#chat-input").addEventListener("input", (e) => {
+  if (state.chatId) {
+    if (e.target.value) chatDrafts.set(state.chatId, e.target.value);
+    else chatDrafts.delete(state.chatId);
+  }
+  $("#chat-send").disabled = !e.target.value.trim() && !chatPending.length;
+  fit(e.target);
+});
+$("#chat-input").addEventListener("paste", (e) => {
+  const imgs = imagesIn(e.clipboardData);
+  if (!imgs.length) return;
+  e.preventDefault();
+  attachChatImages(imgs);
+});
+$("#chat-form").addEventListener("dragover", (e) => {
+  if (!e.dataTransfer || ![...e.dataTransfer.types].includes("Files")) return;
+  e.preventDefault();
+  $("#chat-form").classList.add("dropping");
+});
+$("#chat-form").addEventListener("dragleave", (e) => {
+  if (!$("#chat-form").contains(e.relatedTarget)) $("#chat-form").classList.remove("dropping");
+});
+$("#chat-form").addEventListener("drop", (e) => {
+  $("#chat-form").classList.remove("dropping");
+  const imgs = imagesIn(e.dataTransfer);
+  if (!imgs.length) return;
+  e.preventDefault();
+  attachChatImages(imgs);
+});
+$("#chat-input").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.defaultPrevented) return;
+  if (!e.metaKey && !e.ctrlKey && matchMedia("(pointer: coarse)").matches) return;
+  e.preventDefault();
+  if (!e.repeat) $("#chat-form").requestSubmit();
+});
+// Whether the message got there.
+async function sendChat({ body, images = [], mode, changes = false }) {
+  if (chatSending || !activeChatDetail) return false;
+  chatSending = true;
+  const chatId = activeChatDetail.chat.id, task = chatTask;
+  const model = $("#chat-model").value;
+  let moved = false;
+  try {
+    // Before the agent starts: its move back to review is what posts its answer to the task.
+    if (changes) {
+      await api("PATCH", `/tasks/${task.id}`, { status: "doing" });
+      moved = true;
+    }
+    const detail = await api("POST", `/chats/${encodeURIComponent(chatId)}/messages`, { body, images, model, mode, changes }, "local");
+    if (changes) chatChanging = null;
+    if (state.chatId === chatId) {
+      activeChatDetail = detail;
+      paintChatDetail(true);
+    }
+    loadChatsList();
+    loadRuns();
+    if (changes) loadBoard();
+    return true;
+  } catch (err) {
+    toast(err.message);
+    if (moved) await api("PATCH", `/tasks/${task.id}`, { status: "review" }).catch(() => {});
+    return false;
+  } finally {
+    chatSending = false;
+  }
+}
+
+// The open chat's task, as the board has it, and what the user does with it in review.
+let chatTask = null, chatChanging = null, chatChecking = false, reviewShown = "";
+const inReview = () => Boolean(chatTask && activeChatDetail?.chat.task_key === key(chatTask) && chatTask.status === "review");
+
+async function loadChatTask() {
+  const chat = activeChatDetail?.chat;
+  if (!chat?.task_key) { chatTask = null; paintReview(); return; }
+  let task = null;
+  try { ({ task } = await api("GET", `/tasks/${chat.task_key.split("#")[1]}`)); } catch {}
+  if (activeChatDetail?.chat.id !== chat.id) return;
+  chatTask = task;
+  paintReview();
+}
+
+// The ways on from review, above the message box.
+function paintReview() {
+  const box = $("#chat-review");
+  const show = inReview() && activeChatDetail.run?.state !== "running";
+  const changing = show && chatChanging === activeChatDetail.chat.id;
+  const now = JSON.stringify(show && [key(chatTask), chatTask.url, chatTask.human, changing, chatChecking]);
+  // Redrawing would take the focus from a button.
+  if (now === reviewShown) return;
+  reviewShown = now;
+  box.hidden = !show;
+  $("#chat-input").placeholder = changing ? tr("What should change?") : tr("Message agent… (Enter to send, Shift+Enter for new line)");
+  if (!show) { box.replaceChildren(); return; }
+  const button = (label, title, onclick, attrs = {}) => el("button", { type: "button", class: "btn", title, onclick, ...attrs }, label);
+  const link = /^https?:\/\//i.test(chatTask.url || "") ? chatTask.url : null;
+  box.replaceChildren(
+    el("span", { class: "says" }, tr("{0} is ready for your review", key(chatTask)),
+      ...(link ? [" · ", el("a", { href: link, target: "_blank", rel: "noopener" }, tr("Open its link"))] : [])),
+    // An agent only reads a task that is the user's own.
+    ...(chatTask.human ? [] : [
+      button(tr("Request changes"), tr("Write what should change. Sending it moves the task back to doing"), requestChanges, { "aria-pressed": String(changing) }),
+      button(link ? tr("Commit & push") : tr("Commit & open PR"), tr("Asks the agent to commit this task's work and push it, for a pull request"), commitWork),
+    ]),
+    button(chatChecking ? tr("Checking…") : tr("Mark done"), tr("Checks that the work is committed and merged, then moves the task to done"), markDone,
+      { class: "btn primary", disabled: chatChecking }));
+}
+
+function requestChanges() {
+  chatChanging = chatChanging === activeChatDetail.chat.id ? null : activeChatDetail.chat.id;
+  paintReview();
+  $("#chat-input").focus();
+}
+
+function commitWork() {
+  const k = key(chatTask);
+  const body = [
+    `I reviewed the work on ${k} and it's good. Commit it and put it up for a pull request:`,
+    "",
+    "- Follow this repo's own rules for branches, commits, pull requests and the branch they go into.",
+    `- Commit only what belongs to ${k}, in commits that each make sense alone. If the default branch is checked out, make a branch first.`,
+    "- Push the branch. Open a pull request, or if it has one, update that.",
+    "- If the branch has other tasks' work that isn't merged yet, name those tasks in the description.",
+    `- Put the pull request's link in the url of ${k} with update_task, and leave the task in review.`,
+    "- If you can't open one from here, give me the link where I can create it.",
+    "- Don't merge it.",
+  ].join("\n");
+  // In plan mode it could do none of this.
+  const mode = $("#chat-mode").value;
+  chatChanging = null;
+  sendChat({ body, mode: mode === "plan" ? "default" : mode });
+}
+
+async function markDone() {
+  const chatId = activeChatDetail.chat.id, task = chatTask, k = key(task), board = state.on;
+  chatChecking = true;
+  paintReview();
+  const warnings = [];
+  try {
+    const { left } = await api("GET", `/chats/${encodeURIComponent(chatId)}/left`, null, "local");
+    if (left?.uncommitted) warnings.push(tr("{0} with uncommitted changes on {1}.", plural(left.uncommitted, "file"), left.branch || "HEAD"));
+    if (left?.unmerged) warnings.push(tr("{0} has work that isn't in {1} yet.", left.branch || "HEAD", left.bases.join(tr(" or ")))
+      + (left.fresh ? "" : " " + tr("The remote couldn't be reached, so this may be out of date.")));
+  } catch (e) { warnings.push(tr("The repo couldn't be checked: {0}", e.message)); }
+  chatChecking = false;
+  paintReview();
+  // The user went elsewhere meanwhile: ask nothing about a task they no longer look at.
+  if (state.chatId !== chatId || state.on !== board) return;
+  if (warnings.length && !(await ask([...warnings, "", tr("Mark {0} done anyway?", k)].join("\n"), { yes: tr("Mark done") }))) return;
+  try {
+    await api("PATCH", `/tasks/${task.id}`, { status: "done" }, board);
+    toast(tr("{0} is done", k));
+  } catch (e) { toast(e.message); }
+  loadBoard();
+  if (state.task === task.id) refreshTask();
+}
+
+$("#chat-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (chatSending || !activeChatDetail) return;
+  const body = $("#chat-input").value.trim();
+  if (!body && !chatPending.length) return;
+  const chatId = activeChatDetail.chat.id;
+  const imgs = [...chatPending];
+  const mode = $("#chat-mode").value;
+  // A plan changes nothing yet, so the task stays in review until the changes are asked for.
+  const changes = chatChanging === chatId && inReview() && mode !== "plan";
+  $("#chat-input").value = "";
+  chatDrafts.delete(chatId);
+  chatPending = [];
+  renderChatPending();
+  fit($("#chat-input"));
+  if (await sendChat({ body, images: imgs, mode, changes })) return;
+  if (state.chatId !== chatId) { chatDrafts.set(chatId, body); return; }
+  $("#chat-input").value = body;
+  chatPending = imgs;
+  renderChatPending();
+  fit($("#chat-input"));
+});
+
 loadAgents();
 
 // Agents answering on tasks from this computer, and the chats they have here. See src/runs.rs.
@@ -1690,14 +2636,17 @@ async function loadRuns() {
   const before = runs;
   try { ({ runs, chats, changes = [] } = await api("GET", "/agents/runs", null, "local")); } catch { return; }
   for (const r of runs) {
-    if (r.questions?.length && !before.find((b) => b.id === r.id)?.questions?.length && !(panelTask && onBoard(r) && key(panelTask) === r.task)) {
-      toast(tr("{0} asks you something on {1}", AGENT_NAMES[r.agent], r.task));
+    const label = r.task || r.project;
+    const watching = (state.chatId && state.chatId === r.chat_id) || (panelTask && onBoard(r) && key(panelTask) === r.task);
+    if (r.questions?.length && !before.find((b) => b.id === r.id)?.questions?.length && !watching) {
+      toast(tr("{0} asks you something on {1}", AGENT_NAMES[r.agent], label));
     }
   }
   for (const r of before) {
-    // It answered, unless the user stopped it. The panel shows it to someone looking at the task.
-    if (r.state === "running" && !r.stopped && !runs.some((n) => n.id === r.id) && !(panelTask && onBoard(r) && key(panelTask) === r.task)) {
-      toast(tr("{0} answered on {1}", AGENT_NAMES[r.agent], r.task));
+    const label = r.task || r.project;
+    const watching = (state.chatId && state.chatId === r.chat_id) || (panelTask && onBoard(r) && key(panelTask) === r.task);
+    if (r.state === "running" && !r.stopped && !runs.some((n) => n.id === r.id) && !watching) {
+      toast(tr("{0} answered on {1}", AGENT_NAMES[r.agent], label));
     }
   }
   paintRuns();
@@ -1707,22 +2656,29 @@ const lasted = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`
 
 function paintRuns() {
   document.querySelectorAll(".card .run-chip").forEach((c) => c.remove());
-  for (const r of runs.filter(onBoard)) {
+  for (const r of runs.filter((x) => onBoard(x) && x.task)) {
     const card = document.querySelector(`.card[data-id="${r.task.split("#")[1]}"]`);
     const asks = r.questions?.length > 0;
     const words = asks ? "{0} asks you" : { queued: "{0} is next", running: "{0} is working", failed: "{0} stopped" }[r.state];
     card?.querySelector(".head").after(el("div", { class: "run-chip " + (asks ? "asks" : r.state) }, el("span", { class: "pulse" }), tr(words, AGENT_NAMES[r.agent])));
   }
   const mine = panelTask ? runs.filter((r) => onBoard(r) && r.task === key(panelTask)) : [];
+  const taskChats = panelTask ? sidebarChats.filter((c) => !c.archived && c.shared === (state.on === "shared") && c.task_key === key(panelTask)) : [];
   const talks = panelTask ? chatsOn(key(panelTask)).filter((c) => c.resumes && !mine.some((r) => r.agent === c.agent && r.state === "running")) : [];
   const changed = panelTask && changes.find((c) => onBoard(c) && c.task === key(panelTask) && c.files.length);
-  // Rebuilt only when something changed, so a button keeps the focus; the time moves on in place.
-  const shown = JSON.stringify([panelTask && key(panelTask), mine.map((r) => [r.id, r.state, r.doing, r.questions?.map((q) => q.id)]), talks, changed]);
+  const shown = JSON.stringify([panelTask && key(panelTask), mine.map((r) => [r.id, r.state, r.doing, r.questions?.map((q) => q.id)]), taskChats.map((c) => c.id), talks, changed]);
   if (shown !== runsShown) {
     runsShown = shown;
-    $("#p-runs").replaceChildren(...mine.map(runRow), ...(changed ? [changesBox(changed)] : []), el("div", { class: "opens" }, ...talks.map((c) =>
-      el("button", { type: "button", class: "chat-open", onclick: () => openChat(c) }, icon("terminal"), tr("Open {0}'s chat in a terminal", AGENT_NAMES[c.agent]))),
-      talks.length || changed ? el("button", { type: "button", class: "chat-open", onclick: () => openCode(key(panelTask)) }, icon("code"), tr("Open the repo in VS Code")) : null));
+    $("#p-runs").replaceChildren(
+      ...mine.map(runRow),
+      ...(changed ? [changesBox(changed)] : []),
+      el("div", { class: "opens" },
+        ...taskChats.map((c) => el("button", { type: "button", class: "chat-open", onclick: () => { const cid = c.id, prj = c.project; closeTask(); openChatView(cid, state.on, prj); } },
+          icon("comment"), tr("Open {0} chat", AGENT_NAMES[c.agent]))),
+        ...talks.map((c) => el("button", { type: "button", class: "chat-open", onclick: () => openChat(c) },
+          icon("terminal"), tr("Open {0} in a terminal", AGENT_NAMES[c.agent]))),
+        taskChats.length || talks.length || changed ? el("button", { type: "button", class: "chat-open", onclick: () => openCode(key(panelTask)) },
+          icon("code"), tr("Open the repo in VS Code")) : null));
   }
   for (const r of mine) {
     const time = $(`#p-runs [data-run="${r.id}"] .lasted`);
@@ -1743,9 +2699,14 @@ async function openCode(task, file = null) {
   try { await api("POST", "/agents/changes", { task, file, shared: state.on === "shared" }, "local"); } catch (e) { toast(e.message); }
 }
 
-// Something Claude may not do on its own.
+// Permission prompt inside the ticket slide-over panel.
 function questionBox(r, q) {
-  const title = { Bash: "wants to run", PowerShell: "wants to run", Edit: "wants to edit", Write: "wants to write", Read: "wants to read" }[q.tool];
+  const title = {
+    Bash: "wants to run", PowerShell: "wants to run", run_command: "wants to run",
+    Edit: "wants to edit", edit_file: "wants to edit",
+    Write: "wants to write", write_file: "wants to write",
+    Read: "wants to read", read_file: "wants to read",
+  }[q.tool];
   const answer = (allow, always = false) => async (e) => {
     e.currentTarget.closest(".question").querySelectorAll("button").forEach((b) => { b.disabled = true; });
     try { await api("POST", `/agents/runs/${r.id}/answer`, { question: q.id, allow, always }, "local"); } catch (err) { toast(err.message); }
@@ -1770,27 +2731,34 @@ function runLine(r) {
   const by = writer(r.agent), name = el("b", {}, by.name);
   if (r.state === "failed") {
     return el("div", { class: "run failed by-" + by.id, "data-run": r.id }, avatar(by), el("span", { class: "says" }, name, " ", r.error),
-      button(tr("Try again"), () => startRun(r.agent, r.task, r.why)), button(tr("Dismiss"), () => stopRun(r)));
+      r.task ? button(tr("Try again"), () => startRun(r.agent, r.task, r.why)) : null,
+      button(tr("Dismiss"), () => stopRun(r)));
   }
   return el("div", { class: `run ${r.state} by-${by.id}`, "data-run": r.id }, avatar(by),
     el("span", { class: "says" }, name, " ", r.state === "queued" ? tr("waits for its turn") : r.questions?.length ? tr("waits for your answer") : r.doing),
     el("span", { class: "pulse" }), r.state === "running" ? el("span", { class: "lasted" }) : null,
+    r.chat_id ? button(tr("Open chat"), () => { const cid = r.chat_id, prj = r.project; closeTask(); openChatView(cid, state.on, prj); }) : null,
     button(tr("Stop"), () => stopRun(r)));
 }
 
-async function startRun(agent, task, why, fresh = false) {
+async function startRun(agent, task, why, fresh = false, openView = false) {
   const project = task.split("#")[0];
-  if (!folders[project]) return chooseRepo(project, () => startRun(agent, task, why, fresh));
-  try { await api("POST", "/agents/runs", { agent, task, why, new: fresh, shared: state.on === "shared" }, "local"); }
-  catch (e) { toast(e.message); }
-  loadRuns();
+  if (!folders[project]) return chooseRepo(project, () => startRun(agent, task, why, fresh, openView));
+  try {
+    const detail = await api("POST", "/agents/runs", { agent, task, why, new: fresh, shared: state.on === "shared" }, "local");
+    await loadChatsList();
+    loadRuns();
+    if (openView && detail?.chat?.id) {
+      closeTask();
+      await openChatView(detail.chat.id, state.on, project, detail);
+    }
+  } catch (e) { toast(e.message); }
 }
 
 async function stopRun(r) {
   r.stopped = true;
   try { await api("DELETE", `/agents/runs/${r.id}`, null, "local"); } catch (e) { toast(e.message); }
-  // A stopped agent takes a moment to end.
-  setTimeout(loadRuns, 300);
+  setTimeout(() => { loadRuns(); loadChatsList(); }, 300);
 }
 
 async function openChat({ agent, task, shared }) {
@@ -1811,9 +2779,10 @@ const chatsOn = (task) => chats.filter((c) => onBoard(c) && c.task === task).sor
 
 // The agents, the one that last worked on the task first, with whether its chat goes on.
 function agentsFor(task) {
-  const had = chatsOn(task), last = had[0]?.agent;
+  const had = sidebarChats.filter((c) => !c.archived && c.shared === (state.on === "shared") && c.task_key === task);
+  const last = had[0]?.agent;
   return [...agents].sort((a, b) => (b === last) - (a === last))
-    .map((agent) => ({ agent, last: agent === last, resumes: had.some((c) => c.agent === agent && c.resumes) }));
+    .map((agent) => ({ agent, last: agent === last, resumes: had.some((c) => c.agent === agent) }));
 }
 
 function toggleHandMenu(button, t) {
@@ -1824,10 +2793,20 @@ function toggleHandMenu(button, t) {
     ...agentsFor(task).flatMap(({ agent, resumes }) => {
       const start = (fresh) => () => { closeMenu(); handTo(agent, task, t.status, fresh); };
       return resumes && t.status !== "refinement"
-        ? [item(tr("{0}: continue its chat", AGENT_NAMES[agent]), start(false)), item(tr("{0}: new chat", AGENT_NAMES[agent]), start(true))]
+        ? [item(tr("{0}: open chat", AGENT_NAMES[agent]), () => {
+            closeMenu();
+            const existing = sidebarChats.find((c) => !c.archived && c.shared === (state.on === "shared") && c.task_key === task && c.agent === agent);
+            if (existing) { closeTask(); openChatView(existing.id, state.on, project); }
+            else handTo(agent, task, t.status, false);
+          }),
+          item(tr("{0}: continue work", AGENT_NAMES[agent]), start(false)),
+          item(tr("{0}: new chat", AGENT_NAMES[agent]), start(true))]
         : [item(AGENT_NAMES[agent], start(false))];
     }),
-    agents.includes("claude") && t.status !== "refinement" ? item(tr("{0}: in a terminal", AGENT_NAMES.claude), () => { closeMenu(); handTo("claude", task, t.status, false, true); }) : null,
+    t.status !== "refinement" ? item(tr("Open in a terminal ({0})", AGENT_NAMES[agentsFor(task)[0]?.agent || "claude"]), () => {
+      closeMenu();
+      handTo(agentsFor(task)[0]?.agent || "claude", task, t.status, false, true);
+    }) : null,
     el("div", { class: "label", title: folder || null }, folder ? tr("In {0}", folderName(folder)) : tr("No repo chosen for {0}", project)),
     item(folder ? tr("Change repo…") : tr("Choose repo…"), () => { closeMenu(); chooseRepo(project); }));
   document.body.append(menu);
@@ -1840,11 +2819,11 @@ function toggleHandMenu(button, t) {
 
 $("#p-hand").addEventListener("click", (e) => { if (panelTask) toggleHandMenu(e.currentTarget, panelTask); });
 
-// Agents refine on the board, with no window, and Claude works there too. Gemini can't ask the
-// user anything there, so work opens it in a terminal.
+// Opens or starts the ticket's integrated chat in Kanzo (or opens a terminal when requested).
 async function handTo(agent, task, status, fresh = false, terminal = false) {
-  if (status === "refinement") return startRun(agent, task, "refine");
-  if (agent === "claude" && !terminal && status !== "backlog") return startRun(agent, task, "work", fresh);
+  if (!terminal) {
+    return startRun(agent, task, status === "refinement" ? "refine" : "work", fresh, true);
+  }
   const project = task.split("#")[0], shared = state.on === "shared";
   if (!folders[project]) return chooseRepo(project, () => handTo(agent, task, status, fresh, terminal));
   try {
@@ -2000,6 +2979,21 @@ function leaveField(e) {
   if (fresh && fresh === state.task) closeTask();
   else e.target.blur();
 }
+
+// The installed app's window would open a link in the browser it runs in. The board opens it in the
+// system's default one instead. In a tab, links stay in the browser the user chose for the board.
+// While capturing, as a card's link keeps its click to itself.
+function openInDefaultBrowser(e) {
+  if (e.type === "auxclick" && e.button !== 1) return;
+  const link = e.target.closest?.("a[target=_blank]");
+  if (!link || !/^https?:$/.test(link.protocol) || !matchMedia("(display-mode: standalone)").matches) return;
+  e.preventDefault();
+  const url = link.href;
+  // On another computer than the board's, only its own browser can open it.
+  api("POST", "/open-link", { url }, "local").catch(() => window.open(url, "_blank", "noopener"));
+}
+document.addEventListener("click", openInDefaultBrowser, true);
+document.addEventListener("auxclick", openInDefaultBrowser, true);
 
 // A page can't open a file: link, so the board does, on the computer it runs on.
 panel.addEventListener("click", async (e) => {
@@ -2270,7 +3264,7 @@ $("#p-comment-form").addEventListener("submit", async (e) => {
     fit($("#p-comment"));
     closeMentions();
     await refreshTask();
-    // The new message pushed the box down: keep both in view.
+    // The new comment shows right under the box.
     $("#p-comment-form").scrollIntoView({ block: "nearest" });
     loadBoard();
   } catch (err) { toast(err.message); }
@@ -2449,8 +3443,10 @@ document.addEventListener("keydown", (e) => {
 });
 
 window.addEventListener("hashchange", () => {
-  const { slug, task, board } = readHash();
-  if ((slug || "all") !== state.project || board !== state.on) setProject(slug || "all", board);
+  const { slug, chatId, task, board } = readHash();
+  if ((slug || "all") !== state.project || board !== state.on) setProject(slug || "all", board, Boolean(chatId));
+  if (chatId && chatId !== state.chatId) openChatView(chatId, board, slug || "all");
+  else if (!chatId && state.chatId) closeChatView();
   if (task && task !== state.task) openTask(task);
   else if (!task && state.task) closeTask();
 });
@@ -2489,6 +3485,7 @@ async function poll() {
   }
   if (state.joined && other && other.changes !== state.other?.changes) loadOther();
   await loadRuns();
+  await loadChatsList();
   schedulePoll();
 }
 
@@ -2842,6 +3839,7 @@ function showSection(section) {
   document.querySelectorAll("#settings-nav button").forEach((b) => b.classList.toggle("active", b.dataset.section === section));
   document.querySelectorAll(".settings-pane").forEach((p) => { p.hidden = p.dataset.section !== section; });
   if (section === "about") loadWhatsNew();
+  if (section === "agents") renderAgentSettings();
 }
 
 // Fetched when first shown, so the page doesn't carry the notes on every load.
@@ -2873,6 +3871,16 @@ async function saveSetting(box, fields) {
     await api("PATCH", "/settings", fields);
     loadBoard();
   } catch (err) { box.checked = !box.checked; toast(err.message); }
+}
+for (const agent of ["claude", "gemini"]) {
+  $(`#settings-mode-${agent}`).addEventListener("change", async (e) => {
+    try { await api("PUT", "/agents", { agent, mode: e.target.value }, "local"); } catch (err) { toast(err.message); }
+    loadAgents();
+  });
+  $(`#settings-model-${agent}`).addEventListener("change", async (e) => {
+    try { await api("PUT", "/agents", { agent, model: e.target.value }, "local"); } catch (err) { toast(err.message); }
+    loadAgents();
+  });
 }
 $("#settings-backlog").addEventListener("change", (e) => saveSetting(e.target, { backlog: e.target.checked }));
 $("#settings-refinement").addEventListener("change", (e) => saveSetting(e.target, { refinement: e.target.checked }));
@@ -3059,7 +4067,7 @@ loadDictionary().then(() => {
   loadNetwork();
   schedulePoll();
   {
-    let { slug, task, board } = readHash();
+    let { slug, chatId, task, board } = readHash();
     if (!slug) {
       const saved = localStorageGet("kanzo.project") || "all";
       board = saved.startsWith("@") ? "shared" : "local";
@@ -3071,9 +4079,15 @@ loadDictionary().then(() => {
       checkSharedUpdate();
       state.on = joined ? board : "local";
       state.project = joined || board === "local" ? slug : "all";
+      state.chatId = chatId;
       updateHash();
+      syncMainVisibility();
       loadOther();
-      loadBoard().then(() => { if (task) openTask(task); });
+      loadChatsList();
+      loadBoard().then(() => {
+        if (chatId) openChatView(chatId, state.on, state.project);
+        if (task) openTask(task);
+      });
     });
   }
 });

@@ -1,5 +1,7 @@
+mod acp;
 mod agents;
 mod changes;
+mod chats;
 mod connect;
 mod export;
 mod home;

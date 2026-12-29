@@ -16,9 +16,10 @@ use serde_json::json;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+use crate::agents::{AgentMode, ModelOption};
 use crate::home::Home;
 use crate::push::Push;
-use crate::runs::{Answer, Ask, Runs};
+use crate::runs::{Answer, Ask, CreateChatReq, PatchChatReq, Runs, SendMessageReq};
 use crate::share::{self, Change, Net};
 use crate::store::{self, Error, ImagesOf, Store, TaskPatch};
 use crate::{sync, update};
@@ -212,12 +213,21 @@ fn router(home: Home, guard: Arc<Guard>, shutdown: CancellationToken, push: Arc<
         .route("/api/settings", patch(update_settings));
     let runs = Arc::new(Runs::new(home.clone(), push.clone()));
     let runs = Router::new()
-        .route("/api/agents", get(offer_agents).post(hand_to_agent))
+        .route("/api/agents", get(offer_agents).post(hand_to_agent).put(set_agents))
         .route("/api/agents/runs", get(runs_now).post(ask_agent))
         .route("/api/agents/runs/{id}", delete(stop_run))
         .route("/api/agents/runs/{id}/answer", post(answer_run))
         .route("/api/agents/chat", post(open_chat))
         .route("/api/agents/changes", post(look_at_changes))
+        .route("/api/chats", get(list_chats).post(create_chat))
+        .route("/api/chats/titles", post(sync_chat_titles))
+        .route("/api/chats/stream", get(stream_chats))
+        .route("/api/chats/{id}", get(get_chat).patch(patch_chat).delete(delete_chat))
+        .route("/api/chats/{id}/messages", post(send_chat_message))
+        .route("/api/chats/{id}/answer", post(answer_chat))
+        .route("/api/chats/{id}/stop", post(stop_chat))
+        .route("/api/chats/{id}/left", get(chat_left))
+        .route("/api/chats/{id}/post-comment", post(post_chat_comment))
         .route_layer(middleware::from_fn_with_state(guard.clone(), this_computer))
         .layer(Extension(runs));
     // This computer's browsers, wherever its page shows: it pushes what the board it follows escalates.
@@ -249,6 +259,10 @@ fn router(home: Home, guard: Arc<Guard>, shutdown: CancellationToken, push: Arc<
         )
         // The files are on this computer, whichever board the task is on.
         .route("/api/open", post(open_file).route_layer(middleware::from_fn_with_state(guard.clone(), this_computer)))
+        .route(
+            "/api/open-link",
+            post(open_link).route_layer(middleware::from_fn_with_state(guard.clone(), this_computer)),
+        )
         // Agents run on the computer the user clicks on, whichever board the task is on.
         .route(
             "/api/agents/repo",
@@ -1034,9 +1048,74 @@ async fn open_file(State(home): Shared, Json(o): Json<OpenFile>) -> Reply {
     Ok(Json(json!({})).into_response())
 }
 
+#[derive(Deserialize)]
+struct OpenLink {
+    url: String,
+}
+
+async fn open_link(Json(o): Json<OpenLink>) -> Reply {
+    if !is_web_link(&o.url) {
+        return Err(fail(StatusCode::BAD_REQUEST, "only http and https links open in the browser"));
+    }
+    blocking(move || open_in_default_browser(&o.url)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({})).into_response())
+}
+
+/// An address as a page's `a.href` gives it, so with nothing left to escape. Anything else could
+/// start a program instead of a browser.
+fn is_web_link(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let rest = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://"));
+    rest.is_some_and(|r| r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '['))
+        && url.chars().all(|c| c.is_ascii_graphic() && c != '"')
+}
+
+/// The system's default browser, which isn't always the one the installed app runs in.
+fn open_in_default_browser(url: &str) -> Result<(), String> {
+    let mut cmd = if cfg!(windows) {
+        // Explorer opens a folder instead for some addresses, like those with a comma.
+        let mut cmd = std::process::Command::new("rundll32");
+        cmd.arg("url.dll,FileProtocolHandler");
+        cmd
+    } else {
+        std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" })
+    };
+    let none = std::process::Stdio::null;
+    let child = cmd.arg(url).stdin(none()).stdout(none()).stderr(none()).spawn();
+    let mut child = child.map_err(|e| format!("cannot open the browser: {e}"))?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
 async fn offer_agents(State(home): Shared) -> Reply {
-    let offer = blocking(move || crate::agents::offer(&home)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    let live_models: Option<Vec<ModelOption>> = crate::acp::cached_models();
+    let offer = blocking(move || crate::agents::offer_with_models(&home, live_models))
+        .await?
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(offer).into_response())
+}
+
+#[derive(Deserialize)]
+struct AgentSettings {
+    agent: crate::agents::Agent,
+    auto: Option<bool>,
+    mode: Option<AgentMode>,
+    model: Option<String>,
+}
+
+async fn set_agents(State(home): Shared, Json(s): Json<AgentSettings>) -> Reply {
+    blocking(move || {
+        if s.mode.is_some() || s.model.is_some() {
+            home.set_agent_pref(s.agent, s.mode, s.model.as_deref()).map(drop)
+        } else if let Some(auto) = s.auto {
+            home.set_auto_mode(s.agent, auto)
+        } else {
+            Ok(())
+        }
+    })
+    .await?
+    .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(json!({})).into_response())
 }
 
 async fn repos_here(State(home): Shared) -> Reply {
@@ -1076,8 +1155,135 @@ async fn runs_now(Extension(runs): Extension<Arc<Runs>>) -> Reply {
 }
 
 async fn ask_agent(Extension(runs): Extension<Arc<Runs>>, Json(ask): Json<Ask>) -> Reply {
-    runs.ask(ask).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    let detail = runs.ask(ask).await.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(detail).into_response())
+}
+
+#[derive(Deserialize, Default)]
+struct ListChatsQuery {
+    #[serde(default)]
+    shared: bool,
+    #[serde(default)]
+    archived: bool,
+}
+
+async fn list_chats(Extension(runs): Extension<Arc<Runs>>, Query(q): Query<ListChatsQuery>) -> Reply {
+    let list =
+        blocking(move || runs.list_chats(q.shared, q.archived)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "chats": list })).into_response())
+}
+
+async fn create_chat(Extension(runs): Extension<Arc<Runs>>, Json(req): Json<CreateChatReq>) -> Reply {
+    let detail = runs.create_or_open_chat(req).await.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(detail).into_response())
+}
+
+#[derive(Deserialize)]
+struct SyncTitlesReq {
+    #[serde(default)]
+    shared: bool,
+    titles: std::collections::BTreeMap<String, String>,
+}
+
+async fn sync_chat_titles(Extension(runs): Extension<Arc<Runs>>, Json(req): Json<SyncTitlesReq>) -> Reply {
+    blocking(move || runs.sync_titles(req.shared, req.titles)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({})).into_response())
+}
+
+async fn get_chat(Extension(runs): Extension<Arc<Runs>>, Path(id): Path<String>) -> Reply {
+    let detail = blocking(move || runs.get_chat_detail(&id)).await?.map_err(|e| fail(StatusCode::NOT_FOUND, e))?;
+    Ok(Json(detail).into_response())
+}
+
+async fn patch_chat(
+    Extension(runs): Extension<Arc<Runs>>,
+    Path(id): Path<String>,
+    Json(req): Json<PatchChatReq>,
+) -> Reply {
+    let chat = blocking(move || runs.patch_chat(&id, req)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "chat": chat })).into_response())
+}
+
+async fn delete_chat(Extension(runs): Extension<Arc<Runs>>, Path(id): Path<String>) -> Reply {
+    blocking(move || runs.delete_chat(&id)).await?.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({})).into_response())
+}
+
+async fn send_chat_message(
+    Extension(runs): Extension<Arc<Runs>>,
+    Path(id): Path<String>,
+    Json(req): Json<SendMessageReq>,
+) -> Reply {
+    let detail = runs.send_message(&id, req).await.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(detail).into_response())
+}
+
+async fn answer_chat(Extension(runs): Extension<Arc<Runs>>, Path(id): Path<String>, Json(a): Json<Answer>) -> Reply {
+    runs.answer_chat(&id, &a).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({})).into_response())
+}
+
+async fn stop_chat(Extension(runs): Extension<Arc<Runs>>, Path(id): Path<String>) -> Response {
+    runs.stop_chat(&id);
+    Json(json!({})).into_response()
+}
+
+async fn chat_left(Extension(runs): Extension<Arc<Runs>>, Path(id): Path<String>) -> Reply {
+    let left = runs.left(&id).await.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "left": left })).into_response())
+}
+
+#[derive(Deserialize)]
+struct PostCommentReq {
+    message_id: i64,
+}
+
+async fn post_chat_comment(
+    Extension(runs): Extension<Arc<Runs>>,
+    Path(id): Path<String>,
+    Json(req): Json<PostCommentReq>,
+) -> Reply {
+    runs.post_message_to_task(&id, req.message_id).await.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({})).into_response())
+}
+
+async fn stream_chats(Extension(runs): Extension<Arc<Runs>>) -> Response {
+    use tokio::io::AsyncWriteExt;
+    let mut rx = runs.subscribe();
+    let (reader, mut writer) = tokio::io::duplex(32 * 1024);
+    tokio::spawn(async move {
+        let mut ping = tokio::time::interval(Duration::from_secs(15));
+        let _ = writer.write_all(b": connected\n\n").await;
+        loop {
+            tokio::select! {
+                _ = ping.tick() => {
+                    if writer.write_all(b": ping\n\n").await.is_err() {
+                        break;
+                    }
+                }
+                msg = rx.recv() => match msg {
+                    Ok(payload) => {
+                        let frame = format!("data: {payload}\n\n");
+                        if writer.write_all(frame.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    });
+    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(reader));
+    (
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::CONNECTION, "keep-alive"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn stop_run(Extension(runs): Extension<Arc<Runs>>, Path(id): Path<u64>) -> Response {
@@ -1814,6 +2020,17 @@ mod tests {
             #[cfg(unix)]
             assert_eq!(open_from(&home, None, file).await, "200");
         });
+    }
+
+    #[test]
+    fn only_web_links_open_in_the_browser() {
+        for url in ["https://github.com/a/b/pull/1?x=1,2&y#z", "HTTP://localhost:4242/", "http://[::1]:80/"] {
+            assert!(is_web_link(url), "{url}");
+        }
+        for url in ["file:///C:/x.exe", "calc.exe", "https://", "https://a b", "https://a\"b", "javascript:1", "-x", ""]
+        {
+            assert!(!is_web_link(url), "{url}");
+        }
     }
 
     /// A board for `home` on a free port, on the network the way `net` says.
