@@ -93,17 +93,49 @@ aside {
 .nav .board-label .board-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nav .board-label .down { margin-left: auto; color: var(--danger); }
 .nav .board-sep { height: 1px; margin: 12px 10px 4px; background: var(--border); }
-.nav .more {
-  position: absolute; right: 6px; top: 50%; transform: translateY(-50%); display: none;
-  width: 28px; height: 28px; padding: 5px; border: 0; border-radius: 8px; background: none; color: var(--muted);
+.nav .more, .nav .new-chat, .nav .fold-chats {
+  position: absolute; top: 50%; transform: translateY(-50%);
+  width: 26px; height: 26px; padding: 4px; border: 0; border-radius: 7px; background: none; color: var(--muted);
 }
-.nav .more:hover, .nav .item.menu-open .more { color: var(--text); }
-.nav .item:hover .more, .nav .item:focus-within .more, .nav .item.menu-open .more { display: block; }
+.nav .more { right: 6px; display: none; }
+.nav .new-chat { right: 32px; display: none; }
+.nav .more:hover, .nav .new-chat:hover, .nav .item.menu-open .more { color: var(--text); background: var(--active); }
+.nav .item:hover .more, .nav .item:focus-within .more, .nav .item.menu-open .more,
+.nav .item:hover .new-chat, .nav .item:focus-within .new-chat, .nav .item.menu-open .new-chat { display: grid; place-items: center; }
 .nav .item:hover .count, .nav .item:focus-within .count, .nav .item.menu-open .count { visibility: hidden; }
 .nav .item.menu-open a { background: var(--hover); }
+.nav .item.has-fold > a { padding-left: 26px; }
+.nav .fold-chats { left: 3px; width: 22px; height: 22px; padding: 3px; color: var(--faint); display: grid; place-items: center; }
+.nav .fold-chats:hover { color: var(--text); background: var(--hover); }
+.nav .fold-chats .icon svg, .nav .new-chat .icon svg, .nav .chat-more .icon svg { width: 14px; height: 14px; }
+.nav .fold-chats.folded .icon svg { transform: rotate(-90deg); }
+.project-chats { display: flex; flex-direction: column; gap: 1px; margin: 1px 0 6px 15px; padding-left: 8px; border-left: 1px solid var(--border); }
+.project-chats[hidden] { display: none; }
+.chat-item { position: relative; display: flex; align-items: center; border-radius: 9px; }
+.chat-item a {
+  display: flex; align-items: center; gap: 7px; width: 100%; min-width: 0; padding: 5px 28px 5px 8px;
+  border-radius: 9px; font-size: 13px; color: var(--muted); text-decoration: none; white-space: nowrap;
+}
+.chat-item a:hover, .chat-item a:focus-visible { background: var(--hover); color: var(--text); }
+.chat-item.active a { background: var(--active); color: var(--text); font-weight: 500; }
+.chat-item .chat-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.chat-item .chat-key { flex: none; font-size: 11px; color: var(--faint); }
+.chat-item .agent-dot {
+  flex: none; width: 16px; height: 16px; border-radius: 5px; display: grid; place-items: center;
+  font-size: 10px; font-weight: 700; background: color-mix(in srgb, var(--who) 20%, transparent);
+  color: color-mix(in srgb, var(--who) 82%, var(--text));
+}
+.chat-item .chat-more {
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%); display: none;
+  width: 24px; height: 24px; padding: 4px; border: 0; border-radius: 6px; background: none; color: var(--muted);
+}
+.chat-item:hover .chat-more, .chat-item:focus-within .chat-more, .chat-item.menu-open .chat-more { display: grid; place-items: center; }
+.chat-item .chat-more:hover { color: var(--text); background: var(--active); }
+.rail .project-chats, .rail .nav .new-chat, .rail .nav .fold-chats { display: none !important; }
+@media (max-width: 700px) { .project-chats, .nav .new-chat, .nav .fold-chats { display: none !important; } }
 .nav .item.renaming { display: flex; align-items: center; gap: 10px; padding: 3px 6px 3px 10px; }
 .nav .item.renaming .field { padding: 5px 8px; border-radius: 8px; }
-@media (hover: none) { .nav .more { display: block; } .nav .item .count { visibility: hidden; } }
+@media (hover: none) { .nav .more { display: grid; place-items: center; } .nav .item .count { visibility: hidden; } }
 .menu, .bulk {
   position: fixed; z-index: 30; min-width: 190px; padding: 6px; background: var(--menu);
   border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow);
@@ -416,7 +448,7 @@ html:not(.can-hand) .hand { display: none; }
 .section h3 .count { color: var(--faint); font-weight: 400; }
 /* A chat: agents on the left in their color, the user on the right in a bubble. */
 #p-comments { display: flex; flex-direction: column; gap: 22px; }
-#p-comments:not(:empty) { padding: 6px 0 18px; }
+#p-comments:not(:empty) { padding: 18px 0 6px; }
 .by-claude { --who: #d97757; }
 .by-gemini { --who: #4a86f7; }
 .by-agent { --who: #8a8a83; }
@@ -465,7 +497,7 @@ html:not(.can-hand) .hand { display: none; }
 .comment .remove .icon svg { width: 14px; height: 14px; }
 @media (hover: none) { .comment .remove { visibility: visible; } }
 #p-runs { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
-#p-runs:not(:empty) { padding: 6px 0 12px; }
+#p-runs:not(:empty) { padding: 12px 0 0; }
 .run { display: flex; align-items: center; gap: 12px; width: 100%; font-size: 14px; color: var(--muted); }
 .run b { color: color-mix(in srgb, var(--who) 70%, var(--text)); font-weight: 600; }
 .run .says { flex: 1; min-width: 0; overflow-wrap: anywhere; }
@@ -534,6 +566,123 @@ html:not(.can-hand) .hand { display: none; }
 }
 .composer .send:disabled { opacity: .25; cursor: default; }
 .composer .send .icon svg { width: 16px; height: 16px; stroke-width: 2.2; }
+
+/* Full-screen workspace chat view (Antigravity-style). */
+.chat-view { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
+.chat-head {
+  display: flex; align-items: center; gap: 10px; padding: 12px 20px; min-height: 58px;
+  border-bottom: 1px solid var(--border); flex-wrap: wrap;
+}
+.chat-head .back-board {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 0; border-radius: 99px;
+  background: var(--hover); color: var(--muted); font-size: 13px; font-weight: 500;
+}
+.chat-head .back-board:hover, .chat-head .back-board:focus-visible { background: var(--active); color: var(--text); }
+.chat-head .back-board .icon svg { width: 14px; height: 14px; }
+.chat-head .chat-heading { flex: 1; min-width: 180px; display: flex; align-items: center; gap: 8px; }
+.chat-head h1 {
+  margin: 0; font-size: 16px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.chat-head .ticket-pill, .chat-head .repo-pill, .chat-head .diff-pill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 1px solid var(--border);
+  border-radius: 99px; background: var(--field); color: var(--muted); font-size: 12.5px; white-space: nowrap;
+}
+.chat-head .ticket-pill:hover, .chat-head .repo-pill:hover, .chat-head .diff-pill:hover {
+  background: var(--hover); color: var(--text);
+}
+.chat-head .ticket-pill .icon svg, .chat-head .repo-pill .icon svg, .chat-head .diff-pill .icon svg { width: 14px; height: 14px; }
+.chat-head .diff-pill.has-changes { color: var(--link); border-color: color-mix(in srgb, var(--link) 35%, var(--border)); }
+.chat-head .ghost { width: auto; padding: 6px; color: var(--muted); }
+.chat-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 24px 12px; }
+.chat-canvas { max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+.chat-empty {
+  margin: 8vh auto 0; max-width: 520px; text-align: center; padding: 28px 24px;
+  border: 1px solid var(--border); border-radius: 18px; background: var(--col);
+}
+.chat-empty h2 { margin: 0 0 6px; font-size: 17px; font-weight: 600; }
+.chat-empty p { margin: 0 0 16px; color: var(--muted); font-size: 13.5px; }
+.chat-empty .starters { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.chat-empty .starter {
+  padding: 7px 14px; border: 1px solid var(--border); border-radius: 99px; background: var(--card);
+  font-size: 13px; color: var(--text);
+}
+.chat-empty .starter:hover { background: var(--hover); }
+.chat-sys {
+  align-self: center; padding: 4px 12px; border-radius: 99px; background: var(--field);
+  color: var(--muted); font-size: 12.5px;
+}
+.chat-steps {
+  margin-bottom: 8px; border: 1px solid var(--border); border-radius: 12px; background: var(--col);
+  font-size: 12.5px; overflow: hidden;
+}
+.chat-steps summary {
+  display: flex; align-items: center; gap: 8px; padding: 7px 12px; color: var(--muted);
+  cursor: pointer; user-select: none; list-style: none;
+}
+.chat-steps summary::-webkit-details-marker { display: none; }
+.chat-steps summary:hover { background: var(--hover); color: var(--text); }
+.chat-steps .step-list {
+  display: flex; flex-direction: column; gap: 4px; padding: 6px 12px 10px;
+  border-top: 1px solid var(--border); font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 12px;
+}
+.chat-steps .step-row { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+.chat-steps .step-row.failed { color: var(--danger); }
+.chat-steps .step-dot { width: 6px; height: 6px; border-radius: 50%; background: #2f9e44; flex: none; }
+.chat-steps .step-row.in_progress .step-dot { background: var(--link); animation: pulse 1.2s infinite; }
+.chat-steps .step-row.failed .step-dot { background: var(--danger); }
+.msg-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.msg-btn {
+  display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border: 0; border-radius: 7px;
+  background: none; color: var(--faint); font-size: 12px;
+}
+.msg-btn:hover, .msg-btn:focus-visible { background: var(--hover); color: var(--text); }
+.msg-btn.posted { color: #2f9e44; cursor: default; }
+.msg-btn .icon svg { width: 13px; height: 13px; }
+.chat-diff-drawer {
+  max-width: 860px; width: 100%; margin: 0 auto 10px; padding: 0 24px;
+}
+.chat-composer-wrap { padding: 8px 24px 18px; background: var(--bg); }
+.chat-review { max-width: 860px; margin: 0 auto 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+.chat-review[hidden] { display: none; }
+.chat-review .says { flex: 1; min-width: 160px; }
+.chat-review a { color: var(--link); }
+.chat-review .btn { font-size: 13px; }
+.chat-review .btn[aria-pressed="true"] { background: color-mix(in srgb, var(--link) 22%, transparent); }
+.chat-review .btn:disabled { opacity: .6; cursor: default; }
+.chat-composer {
+  max-width: 860px; margin: 0 auto; background: var(--field); border: 1px solid var(--border);
+  border-radius: 18px; padding: 6px 10px 8px; transition: border-color .15s;
+}
+.chat-composer:focus-within { border-color: color-mix(in srgb, var(--link) 55%, var(--border)); }
+.chat-composer.dropping { background: var(--hover); border-color: var(--link); }
+.chat-composer textarea {
+  display: block; width: 100%; min-height: 54px; max-height: 36vh; resize: none; border: 0;
+  background: none; padding: 8px 8px 6px; font-size: 15px; line-height: 1.5;
+}
+.chat-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 4px 4px 0; }
+.chat-controls select.pill-select {
+  appearance: none; -webkit-appearance: none; border: 1px solid var(--border); border-radius: 99px;
+  background-color: var(--card); padding: 4px 26px 4px 11px; font-size: 12.5px; color: var(--text); cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238f8f8f' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 8px center; background-size: 12px;
+  max-width: 220px; text-overflow: ellipsis;
+}
+.chat-controls select.pill-select:hover { background-color: var(--hover); }
+.chat-controls .spacer { flex: 1; }
+.chat-controls .attach-btn {
+  display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0;
+  border-radius: 50%; background: none; color: var(--muted);
+}
+.chat-controls .attach-btn:hover { background: var(--hover); color: var(--text); }
+.chat-controls .attach-btn .icon svg { width: 16px; height: 16px; }
+.chat-controls .send-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 32px; min-width: 32px;
+  padding: 0 12px; border: 0; border-radius: 99px; background: var(--accent); color: var(--accent-text);
+  font-size: 13px; font-weight: 500;
+}
+.chat-controls .send-btn:disabled { opacity: .28; cursor: default; }
+.chat-controls .send-btn.stop { background: var(--danger); color: #fff; }
+.chat-controls .send-btn .icon svg { width: 15px; height: 15px; }
 
 .md > :first-child { margin-top: 0; }
 .md > :last-child { margin-bottom: 0; }
@@ -726,6 +875,48 @@ html:not(.ready) aside { visibility: hidden; }
   </header>
   <div class="columns" id="columns"></div>
   <div class="list" id="list" hidden></div>
+  <section class="chat-view" id="chat-view" hidden>
+    <div class="chat-head">
+      <button class="back-board" type="button" id="chat-back" title="Back to board"><span class="icon" data-icon="arrowLeft"></span><span id="chat-project-name"></span></button>
+      <div class="chat-heading">
+        <button class="ticket-pill" type="button" id="chat-ticket-btn" hidden></button>
+        <h1 id="chat-title"></h1>
+      </div>
+      <button class="repo-pill" type="button" id="chat-repo-btn" title="Open repository in VS Code"><span class="icon" data-icon="folder"></span><span id="chat-repo-label"></span></button>
+      <button class="diff-pill" type="button" id="chat-diff-btn" hidden></button>
+      <button class="ghost" type="button" id="chat-more-btn" title="Chat options" aria-label="Chat options"><span class="icon" data-icon="more"></span></button>
+    </div>
+    <div class="chat-scroll" id="chat-scroll">
+      <div id="chat-diff-box" class="chat-diff-drawer" hidden></div>
+      <div class="chat-canvas" id="chat-messages"></div>
+      <div class="chat-canvas" id="chat-live"></div>
+    </div>
+    <div class="chat-composer-wrap">
+      <div class="chat-review" id="chat-review" role="group" aria-label="Review" hidden></div>
+      <form class="chat-composer" id="chat-form">
+        <div class="thumbs" id="chat-pending"></div>
+        <textarea id="chat-input" rows="2" placeholder="Message agent… (Enter to send, Shift+Enter for new line)"></textarea>
+        <div class="chat-controls">
+          <select class="pill-select" id="chat-agent" aria-label="Agent">
+            <option value="gemini">Gemini</option>
+            <option value="claude">Claude</option>
+          </select>
+          <select class="pill-select" id="chat-model" aria-label="Model"></select>
+          <select class="pill-select" id="chat-mode" aria-label="Execution mode">
+            <option value="plan">Plan</option>
+            <option value="accept-edits">Accept edits</option>
+            <option value="auto">Auto</option>
+            <option value="default">Ask</option>
+          </select>
+          <span class="spacer"></span>
+          <input type="file" id="chat-file-input" accept="image/*" multiple hidden>
+          <button class="attach-btn" type="button" id="chat-attach" title="Attach image" aria-label="Attach image"><span class="icon" data-icon="image"></span></button>
+          <button class="send-btn stop" type="button" id="chat-stop" hidden>Stop</button>
+          <button class="send-btn" type="submit" id="chat-send" disabled><span class="icon" data-icon="send"></span></button>
+        </div>
+      </form>
+    </div>
+  </section>
 </main>
 
 <div class="bulk" id="bulk" hidden>
@@ -770,8 +961,6 @@ html:not(.ready) aside { visibility: hidden; }
     </div>
     <div class="section" data-prop="comments">
       <h3>Comments <span class="count" id="p-comment-count"></span></h3>
-      <div id="p-comments"></div>
-      <div id="p-runs" aria-live="polite"></div>
       <form class="composer" id="p-comment-form">
         <div class="replying" id="p-replying" hidden></div>
         <div class="thumbs" id="p-pending"></div>
@@ -779,6 +968,8 @@ html:not(.ready) aside { visibility: hidden; }
         <div class="results suggest" id="p-mentions" role="listbox" aria-label="Agents" hidden></div>
         <button class="send" id="p-send" type="submit" title="Send (Enter). Shift+Enter starts a new line" aria-label="Send comment" disabled><span class="icon" data-icon="send"></span></button>
       </form>
+      <div id="p-runs" aria-live="polite"></div>
+      <div id="p-comments"></div>
     </div>
   </div>
 </div>
@@ -792,6 +983,7 @@ html:not(.ready) aside { visibility: hidden; }
     <div class="settings-body">
       <nav id="settings-nav">
         <button class="ghost" data-section="board"><span class="icon" data-icon="board"></span>Board</button>
+        <button class="ghost" data-section="agents" id="settings-agents-tab" hidden><span class="icon" data-icon="terminal"></span>Agents</button>
         <button class="ghost" data-section="sync"><span class="icon" data-icon="sync"></span>Sync</button>
         <button class="ghost" data-section="about"><span class="icon" data-icon="info"></span>About</button>
       </nav>
@@ -808,14 +1000,6 @@ html:not(.ready) aside { visibility: hidden; }
         <label class="setting" id="settings-notify-row">
           <span class="text">Notifications<span>When an agent escalates a task, on this computer</span></span>
           <span class="switch"><input type="checkbox" id="settings-notify" aria-label="Notifications"><span></span></span>
-        </label>
-        <label class="setting" id="settings-auto-claude-row" hidden>
-          <span class="text">Auto mode for Claude<span>On this computer, an automatic check decides what it may run. It still asks before it pushes, deletes a folder or discards changes in git. Off: it asks about all but edits, tests and builds</span></span>
-          <span class="switch"><input type="checkbox" id="settings-auto-claude" aria-label="Auto mode for Claude"><span></span></span>
-        </label>
-        <label class="setting" id="settings-auto-gemini-row" hidden>
-          <span class="text">Auto mode for Gemini<span>On this computer, it may run commands, and an automatic check decides which. Pushing, deleting folders and discarding changes in git are always refused. Off: it only edits files. It asks you in its comment</span></span>
-          <span class="switch"><input type="checkbox" id="settings-auto-gemini" aria-label="Auto mode for Gemini"><span></span></span>
         </label>
         <label class="setting">
           <span class="text">Backlog column<span>A column before todo, for tasks agents leave alone</span></span>
@@ -835,6 +1019,39 @@ html:not(.ready) aside { visibility: hidden; }
         </label>
         <h3>Task properties</h3>
         <p>Turn one off to hide it on the board and leave it out of what agents get. Nothing is deleted.</p>
+      </section>
+      <section class="settings-pane" data-section="agents" id="settings-agents-pane" hidden>
+        <h3>Gemini (Antigravity)</h3>
+        <label class="setting" id="settings-gemini-mode-row">
+          <span class="text">Default mode<span>Applied when starting new Gemini chats on this computer</span></span>
+          <select class="field" id="settings-mode-gemini" style="width:auto" aria-label="Gemini default mode">
+            <option value="plan">Plan</option>
+            <option value="accept-edits">Accept edits</option>
+            <option value="auto">Auto</option>
+            <option value="default">Ask</option>
+          </select>
+        </label>
+        <label class="setting" id="settings-gemini-model-row">
+          <span class="text">Default model<span>Pre-selected model for new Gemini chats</span></span>
+          <select class="field" id="settings-model-gemini" style="width:auto; max-width:240px" aria-label="Gemini default model"></select>
+        </label>
+        <h3>Claude</h3>
+        <label class="setting" id="settings-claude-mode-row">
+          <span class="text">Default mode<span>Applied when starting new Claude chats on this computer</span></span>
+          <select class="field" id="settings-mode-claude" style="width:auto" aria-label="Claude default mode">
+            <option value="plan">Plan</option>
+            <option value="accept-edits">Accept edits</option>
+            <option value="auto">Auto</option>
+            <option value="default">Ask</option>
+          </select>
+        </label>
+        <label class="setting" id="settings-claude-model-row">
+          <span class="text">Default model<span>Pre-selected model for new Claude chats</span></span>
+          <select class="field" id="settings-model-claude" style="width:auto; max-width:240px" aria-label="Claude default model"></select>
+        </label>
+        <h3>Project workfolders</h3>
+        <p>Repositories on this computer automatically used when opening chats or handing tickets to agents.</p>
+        <div id="settings-project-folders"></div>
       </section>
       <form class="settings-pane" data-section="sync" id="sync-form">
         <h3>Sync</h3>

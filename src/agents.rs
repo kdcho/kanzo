@@ -12,11 +12,54 @@ use serde::{Deserialize, Serialize};
 use crate::connect;
 use crate::home::Home;
 
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Agent {
     Claude,
     Gemini,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentMode {
+    Plan,
+    AcceptEdits,
+    #[default]
+    Auto,
+    Default,
+}
+
+impl AgentMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgentMode::Plan => "plan",
+            AgentMode::AcceptEdits => "accept-edits",
+            AgentMode::Auto => "auto",
+            AgentMode::Default => "default",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "plan" => AgentMode::Plan,
+            "accept-edits" | "acceptEdits" => AgentMode::AcceptEdits,
+            "default" | "manual" | "ask" => AgentMode::Default,
+            _ => AgentMode::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelOption {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentPref {
+    pub mode: Option<AgentMode>,
+    pub model: Option<String>,
 }
 
 impl Agent {
@@ -164,21 +207,69 @@ fn expand(folder: &Path) -> PathBuf {
 /// What the board needs to offer the button: the agents, and the folders already chosen.
 #[derive(Serialize)]
 pub struct Offer {
-    agents: &'static [Agent],
-    folders: BTreeMap<String, PathBuf>,
-    /// Whose auto mode is on.
-    auto: Vec<Agent>,
+    pub agents: &'static [Agent],
+    pub folders: BTreeMap<String, PathBuf>,
+    /// Whose auto mode is on (kept for compatibility).
+    pub auto: Vec<Agent>,
+    /// Default mode and model per agent on this computer.
+    pub defaults: BTreeMap<Agent, ResolvedPref>,
+    /// Known models per agent for the picker.
+    pub models: BTreeMap<Agent, Vec<ModelOption>>,
 }
 
-pub fn offer(home: &Home) -> Result<Offer, String> {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedPref {
+    pub mode: AgentMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+pub fn default_models(agent: Agent) -> Vec<ModelOption> {
+    let pair = |id: &str, name: &str| ModelOption { id: id.into(), name: name.into() };
+    match agent {
+        Agent::Claude => vec![
+            pair("", "Claude Default"),
+            pair("claude-opus-5-6", "Claude Opus 5.6"),
+            pair("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+            pair("claude-haiku-4-5", "Claude Haiku 4.5"),
+            pair("opus", "Opus (Latest)"),
+            pair("sonnet", "Sonnet (Latest)"),
+        ],
+        Agent::Gemini => vec![
+            pair("gemini-4-neon-medium", "Gemini Neon (Medium)"),
+            pair("gemini-4-neon-high", "Gemini Neon (High)"),
+            pair("gemini-4-neon-xhigh", "Gemini Neon (XHigh)"),
+            pair("gemini-4-neon-low", "Gemini Neon (Low)"),
+            pair("gemini-4-carbon-medium", "Gemini Carbon (Medium)"),
+            pair("gemini-4-carbon-high", "Gemini Carbon (High)"),
+            pair("gemini-4-carbon-low", "Gemini Carbon (Low)"),
+            pair("gemini-4-hydrogen-medium", "Gemini Hydrogen (Medium)"),
+            pair("gemini-4-hydrogen-high", "Gemini Hydrogen (High)"),
+            pair("gemini-4-hydrogen-low", "Gemini Hydrogen (Low)"),
+            pair("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+            pair("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+        ],
+    }
+}
+
+pub fn offer_with_models(home: &Home, gemini_live: Option<Vec<ModelOption>>) -> Result<Offer, String> {
     let said = |e| format!("{e:#}");
     let mut auto = Vec::new();
+    let mut defaults = BTreeMap::new();
+    let mut models = BTreeMap::new();
     for agent in Agent::ALL {
-        if home.auto_mode(agent).map_err(said)? {
+        let pref = home.agent_pref(agent).map_err(said)?;
+        if pref.mode == AgentMode::Auto {
             auto.push(agent);
         }
+        defaults.insert(agent, pref);
+        let list = match (agent, gemini_live.as_ref()) {
+            (Agent::Gemini, Some(live)) if !live.is_empty() => live.clone(),
+            _ => default_models(agent),
+        };
+        models.insert(agent, list);
     }
-    Ok(Offer { agents: available(), folders: home.folders().map_err(said)?, auto })
+    Ok(Offer { agents: available(), folders: home.folders().map_err(said)?, auto, defaults, models })
 }
 
 /// Remembers the folder the user chose for a project. Quotes come with a path that Explorer copied.

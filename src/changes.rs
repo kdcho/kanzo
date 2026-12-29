@@ -76,6 +76,72 @@ pub fn add(all: &mut Changed, before: &Snapshot, after: &Snapshot) {
     }
 }
 
+/// What is left to do in a repo before the work on a task is really done.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Left {
+    /// The task's own branch if it has one, named like `api#12-add-login`, or the one checked out.
+    pub branch: Option<String>,
+    /// How many files on that branch have changes that no commit has.
+    pub uncommitted: usize,
+    /// Whether the branch has work that none of `bases` has.
+    pub unmerged: bool,
+    /// The branches work is merged into, as far as this repo has them.
+    pub bases: Vec<String>,
+    /// Whether `bases` are as the remote has them now.
+    pub fresh: bool,
+}
+
+/// The branches work is usually merged into: the remote's default one and the common names.
+/// On the remote if there is one, as a merged pull request shows only there until a pull.
+pub fn bases(folder: &Path) -> Vec<String> {
+    let default = git(folder, None, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).and_then(line);
+    let default = default.and_then(|d| d.strip_prefix("origin/").map(String::from));
+    let mut names: Vec<String> = default.into_iter().collect();
+    for name in ["main", "master", "dev", "develop"] {
+        if !names.iter().any(|n| n == name) {
+            names.push(name.into());
+        }
+    }
+    let there = |prefix: &str| {
+        let has = |name: &&String| {
+            git(folder, None, &["rev-parse", "--verify", "--quiet", &format!("{prefix}{name}^{{commit}}")]).is_some()
+        };
+        names.iter().filter(has).map(|n| format!("{prefix}{n}")).collect::<Vec<_>>()
+    };
+    let remote = there("refs/remotes/origin/");
+    if remote.is_empty() { there("refs/heads/") } else { remote }
+}
+
+/// None outside a git repo. `task` is a key like `api#12`.
+pub fn left(folder: &Path, task: &str, bases: &[String]) -> Option<Left> {
+    git(folder, None, &["rev-parse", "--show-toplevel"])?;
+    let current = git(folder, None, &["symbolic-ref", "--quiet", "--short", "HEAD"]).and_then(line);
+    let all = git(folder, None, &["for-each-ref", "--format=%(refname:short)", "refs/heads/"]).unwrap_or_default();
+    let all = String::from_utf8_lossy(&all).into_owned();
+    let is_own = |b: &str| b.strip_prefix(task).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
+    // The one checked out first, if a task has several.
+    let own = current.as_deref().filter(|b| is_own(b)).or_else(|| all.lines().find(|b| is_own(b)));
+    let branch = own.map(String::from).or_else(|| current.clone());
+    // What is uncommitted belongs to the branch that is checked out, maybe another task's.
+    let uncommitted = if branch == current {
+        let status = git(folder, None, &["status", "--porcelain"]).unwrap_or_default();
+        String::from_utf8_lossy(&status).lines().count()
+    } else {
+        0
+    };
+    let tip = branch.as_ref().map_or("HEAD".into(), |b| format!("refs/heads/{b}"));
+    let has_commit = git(folder, None, &["rev-parse", "--verify", "--quiet", &tip]).is_some();
+    // Merging it again would change nothing: true after a merge, a squash and a rebase alike.
+    let merged = |base: &String| {
+        let tree = git(folder, None, &["rev-parse", &format!("{base}^{{tree}}")]).and_then(line);
+        git(folder, None, &["merge-base", "--is-ancestor", &tip, base]).is_some()
+            || tree.is_some() && git(folder, None, &["merge-tree", "--write-tree", base, &tip]).and_then(line) == tree
+    };
+    let unmerged = has_commit && !bases.is_empty() && !bases.iter().any(merged);
+    let short = |b: &String| b.trim_start_matches("refs/heads/").trim_start_matches("refs/remotes/").to_string();
+    Some(Left { branch, uncommitted, unmerged, bases: bases.iter().map(short).collect(), fresh: true })
+}
+
 /// VS Code's command, which isn't on the PATH of every Mac that has it.
 fn vs_code(path: &OsStr) -> Result<PathBuf, String> {
     let known = if cfg!(windows) {
@@ -158,5 +224,51 @@ mod tests {
         let staged = git(repo, None, &["diff", "--cached", "--name-only"]).unwrap();
         assert!(staged.is_empty(), "the user's index is untouched");
         assert!(open_file(OsStr::new(""), &all, "theirs.txt").unwrap_err().contains("no agent changed"));
+    }
+
+    #[test]
+    fn knows_what_is_left_before_a_task_is_done() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        assert!(left(&repo.join("missing"), "api#1", &[]).is_none());
+        let run = |args: &[&str]| {
+            let own = ["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false"];
+            git(repo, None, &[&own[..], args].concat()).unwrap_or_else(|| panic!("git {args:?}"))
+        };
+        let commit = |file: &str| {
+            std::fs::write(repo.join(file), file).unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-qm", file]);
+        };
+        let now = |task: &str| {
+            let l = left(repo, task, &bases(repo)).unwrap();
+            (l.branch.unwrap(), l.uncommitted, l.unmerged)
+        };
+        run(&["init", "-q", "-b", "main"]);
+        commit("first");
+        run(&["switch", "-qc", "api#1-login"]);
+        std::fs::write(repo.join("a"), "a").unwrap();
+        assert_eq!(now("api#1"), ("api#1-login".into(), 1, false));
+        commit("a");
+        commit("b");
+        assert_eq!(now("api#1"), ("api#1-login".into(), 0, true));
+
+        // Another task's branch, checked out with its own changes, says nothing about this one.
+        run(&["switch", "-qc", "api#12-other", "main"]);
+        std::fs::write(repo.join("c"), "c").unwrap();
+        assert_eq!(now("api#1"), ("api#1-login".into(), 0, true));
+        assert_eq!(now("api#12"), ("api#12-other".into(), 1, false));
+        assert_eq!(now("api#7"), ("api#12-other".into(), 1, false), "no branch of its own");
+        commit("c");
+
+        // A squash leaves the branch's own commits out of main, and main may go on.
+        run(&["switch", "-q", "main"]);
+        run(&["merge", "-q", "--squash", "api#1-login"]);
+        run(&["commit", "-qm", "squashed"]);
+        commit("later");
+        assert_eq!(now("api#1"), ("api#1-login".into(), 0, false));
+        assert_eq!(now("api#12"), ("api#12-other".into(), 0, true));
+        run(&["merge", "-q", "--no-edit", "api#12-other"]);
+        assert_eq!(now("api#12"), ("api#12-other".into(), 0, false));
     }
 }

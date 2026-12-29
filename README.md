@@ -95,7 +95,7 @@ The board opens at http://localhost:4242. That's all the setup there is: the fir
 - **Files:** `[name](file:///path)` in a description or comment opens in your editor.
 - **Task panel:** drag its left edge to resize it, or expand it to the whole window. Double-click the edge to reset it.
 - **Sidebar:** the panel button beside search folds it to its icons. Drag a project to reorder the list, for everyone on a shared board. A project with no open tasks can be archived from its **⋯** menu: it moves to a folded **Archived** group under the others and keeps its tasks, and agents' `list_projects` leaves it out until it has an open task again. **Restore** brings it back.
-- **App:** in Chrome or Edge, **Install app** at the bottom of the sidebar makes the board an app of its own. `⌘1`–`⌘8` pick a project, `⌘9` the last one, `⌘0` all of them. On macOS, `kanzo` then opens it instead of a tab, on the default port.
+- **App:** in Chrome or Edge, **Install app** at the bottom of the sidebar makes the board an app of its own. Its links open in your default browser. `⌘1`–`⌘8` pick a project, `⌘9` the last one, `⌘0` all of them. On macOS, `kanzo` then opens it instead of a tab, on the default port.
 - **Updates:** when a new version is out, the sidebar offers it. One click installs it.
 
 ## Connect your agents
@@ -164,6 +164,7 @@ On Windows and macOS, **Hand to agent**, the terminal icon on a card or the butt
 - **To be asked about more,** turn off **Auto mode for Claude** in Settings: then it asks about everything but edits in the repo, tests and builds.
 - **Gemini** can't ask while it works, so it writes its questions in its comment, and goes on when you answer with `@gemini`. At first it only edits files. **Auto mode for Gemini** in Settings lets it run commands too, except to push, delete folders or discard changes in git. Like Claude's, its check is a judgment, and it can change files outside the repo.
 - **What an agent changed:** the task lists the files. Click one to compare it with how it was before, in VS Code.
+- **When it's in review,** the chat has three buttons above the message box. **Request changes** moves the task back to `doing` with your next message. **Commit & open PR** asks the agent to commit, push and link the pull request on the task; without a tool to open one, like `gh`, it gives you the link to create it. **Mark done** warns you first about uncommitted changes, or work that isn't merged yet.
 - **Only after refinement:** on a task in refinement it only reads, and Kanzo checks that on the board.
 
 The first time, it asks which of this computer's git repos the project is, or for a folder's path; **Change repo…** in the same menu picks another. Each computer remembers its own, under `[folders]` in `config.toml`. One that joined another board opens agents itself, in its own repos.
