@@ -2546,7 +2546,8 @@ async function sendChat({ body, images = [], mode, changes = false }) {
 
 // The open chat's task, as the board has it, and what the user does with it in review.
 let chatTask = null, chatChanging = null, chatChecking = false, reviewShown = "";
-const inReview = () => Boolean(chatTask && activeChatDetail?.chat.task_key === key(chatTask) && chatTask.status === "review");
+const chatTaskIs = (status) => Boolean(chatTask && activeChatDetail?.chat.task_key === key(chatTask) && chatTask.status === status);
+const inReview = () => chatTaskIs("review");
 
 async function loadChatTask() {
   const chat = activeChatDetail?.chat;
@@ -2558,12 +2559,13 @@ async function loadChatTask() {
   paintReview();
 }
 
-// The ways on from review, above the message box.
+// The ways on from review, above the message box, and that the task is done once it is.
 function paintReview() {
   const box = $("#chat-review");
-  const show = inReview() && activeChatDetail.run?.state !== "running";
-  const changing = show && chatChanging === activeChatDetail.chat.id;
-  const now = JSON.stringify(show && [key(chatTask), chatTask.url, chatTask.human, changing, chatChecking]);
+  const done = chatTaskIs("done");
+  const show = done || (inReview() && activeChatDetail.run?.state !== "running");
+  const changing = show && !done && chatChanging === activeChatDetail.chat.id;
+  const now = JSON.stringify(show && [key(chatTask), done, chatTask.url, chatTask.human, changing, chatChecking]);
   // Redrawing would take the focus from a button.
   if (now === reviewShown) return;
   reviewShown = now;
@@ -2572,9 +2574,11 @@ function paintReview() {
   if (!show) { box.replaceChildren(); return; }
   const button = (label, title, onclick, attrs = {}) => el("button", { type: "button", class: "btn", title, onclick, ...attrs }, label);
   const link = /^https?:\/\//i.test(chatTask.url || "") ? chatTask.url : null;
-  box.replaceChildren(
-    el("span", { class: "says" }, tr("{0} is ready for your review", key(chatTask)),
-      ...(link ? [" · ", el("a", { href: link, target: "_blank", rel: "noopener" }, tr("Open its link"))] : [])),
+  const says = el("span", { class: "says" }, ...(done ? [statusIcon("done")] : []),
+    tr(done ? "{0} is done" : "{0} is ready for your review", key(chatTask)),
+    ...(link ? [" · ", el("a", { href: link, target: "_blank", rel: "noopener" }, tr("Open its link"))] : []));
+  if (done) { box.replaceChildren(says); return; }
+  box.replaceChildren(says,
     // An agent only reads a task that is the user's own.
     ...(chatTask.human ? [] : [
       button(tr("Request changes"), tr("Write what should change. Sending it moves the task back to doing"), requestChanges, { "aria-pressed": String(changing) }),

@@ -1,3 +1,7 @@
+## 0.4.3+refinement.25
+
+A chat whose task is done says so above the message box, in place of the review buttons, for as long as the task stays in `done`.
+
 ## 0.4.3+refinement.24
 
 Choosing a workfolder in **New project** also links the repo of its git remote, so there's no repo to type. The repo box shows only without a workfolder, or when its repo can't be linked: it has no remote, or another project has it. A path that isn't a folder is refused right when you pick it.
