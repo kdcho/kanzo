@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::connect;
-use crate::home::Home;
+use crate::home::{Extra, Home};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -209,6 +209,8 @@ fn expand(folder: &Path) -> PathBuf {
 pub struct Offer {
     pub agents: &'static [Agent],
     pub folders: BTreeMap<String, PathBuf>,
+    /// The other folders agents may use, by project.
+    pub extras: BTreeMap<String, Vec<Extra>>,
     /// Whose auto mode is on (kept for compatibility).
     pub auto: Vec<Agent>,
     /// Default mode and model per agent on this computer.
@@ -269,7 +271,8 @@ pub fn offer_with_models(home: &Home, gemini_live: Option<Vec<ModelOption>>) -> 
         };
         models.insert(agent, list);
     }
-    Ok(Offer { agents: available(), folders: home.folders().map_err(said)?, auto, defaults, models })
+    let (folders, extras) = (home.folders().map_err(said)?, home.extra_folders().map_err(said)?);
+    Ok(Offer { agents: available(), folders, extras, auto, defaults, models })
 }
 
 /// A folder as the user typed it. Quotes come with a path that Explorer copied.
@@ -309,6 +312,37 @@ pub fn choose(home: &Home, project: &str, folder: &str) -> Result<PathBuf, Strin
     let folder = folder_here(folder)?;
     home.set_folder(project, &folder).map_err(|e| format!("{e:#}"))?;
     Ok(folder)
+}
+
+/// Remembers the other folders agents may use for a project, in place of those it had.
+pub fn set_extras(home: &Home, project: &str, extras: Vec<Extra>) -> Result<Vec<Extra>, String> {
+    project_of(&format!("{project}#1")).map_err(|_| format!("{project:?} is not a project"))?;
+    let said = |e| format!("{e:#}");
+    let had = home.extra_folders().map_err(said)?.remove(project).unwrap_or_default();
+    let own = home.folders().map_err(said)?.get(project).map(|f| expand(f));
+    let mut all: Vec<Extra> = Vec::new();
+    for Extra { folder, note } in extras {
+        // One that is gone by now must not keep the user from changing the others.
+        let folder =
+            if had.iter().any(|h| h.folder == folder) { folder } else { folder_here(&folder.to_string_lossy())? };
+        if own.as_ref() == Some(&expand(&folder)) {
+            return Err(format!("{} is already this project's workfolder", folder.display()));
+        }
+        if all.iter().any(|e| e.folder == folder) {
+            return Err(format!("{} is already there", folder.display()));
+        }
+        let note: String = note.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(500).collect();
+        all.push(Extra { folder, note });
+    }
+    home.set_extra_folders(project, &all).map_err(said)?;
+    Ok(all)
+}
+
+/// The other folders agents may use for a project, without those that aren't there now.
+pub fn extras_of(home: &Home, project: &str) -> Vec<Extra> {
+    let extras = home.extra_folders().unwrap_or_default().remove(project).unwrap_or_default();
+    let extras = extras.into_iter().map(|e| Extra { folder: expand(&e.folder), ..e });
+    extras.filter(|e| e.folder.is_absolute() && e.folder.is_dir()).collect()
 }
 
 /// Folders that hold no code of the user's, or that macOS asks for permission to look into.
@@ -379,14 +413,25 @@ pub fn folder_of(home: &Home, key: &str) -> Result<PathBuf, String> {
 }
 
 /// Opens an agent in a terminal on a task.
-pub fn start(agent: Agent, key: &str, session: Session, folder: &Path, auto: bool) -> Result<(), String> {
+pub fn start(
+    agent: Agent,
+    key: &str,
+    session: Session,
+    folder: &Path,
+    extras: &[Extra],
+    auto: bool,
+) -> Result<(), String> {
     project_of(key)?;
     // It can come from the agent's own output, and goes on a command line.
     let (Session::New(id) | Session::Work(id) | Session::Look(id)) = session;
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || id.starts_with('-') {
         return Err(format!("{} has no chat on {key} here", agent.name()));
     }
-    open(agent, folder, key, &session_args(agent, key, session, auto))
+    // Windows Terminal would take what follows a `;` for a command of its own.
+    let extras = extras.iter().map(|e| e.folder.to_string_lossy()).filter(|f| !f.contains(';'));
+    let mut args: Vec<String> = extras.flat_map(|f| ["--add-dir".into(), f.into_owned()]).collect();
+    args.extend(session_args(agent, key, session, auto));
+    open(agent, folder, key, &args)
 }
 
 fn open(agent: Agent, folder: &Path, key: &str, args: &[String]) -> Result<(), String> {
@@ -453,7 +498,7 @@ mod tests {
             let said = args.last().unwrap();
             assert!(said.contains("api#12") && !said.contains([';', '"', '\'']), "{said}");
             for bad in ["", "-x", "a b", "a;b"] {
-                assert!(start(agent, "api#12", Session::Work(bad), Path::new("."), false).is_err(), "{bad}");
+                assert!(start(agent, "api#12", Session::Work(bad), Path::new("."), &[], false).is_err(), "{bad}");
             }
         }
     }
@@ -524,6 +569,39 @@ mod tests {
         }
         assert_eq!(home.folders().unwrap(), folders, "the switch is no folder");
         assert!(!Home::open(home.dir.clone()).unwrap().config.auto_mode);
+    }
+
+    #[test]
+    fn a_project_can_have_more_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::open(dir.path().join("kanzo")).unwrap();
+        let make = |name: &str| {
+            let folder = dir.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            folder
+        };
+        let (own, public, docs) = (make("own"), make("the 'public' one"), make("docs"));
+        let extra = |folder: &Path, note: &str| Extra { folder: folder.into(), note: note.into() };
+        choose(&home, "api", own.to_str().unwrap()).unwrap();
+
+        assert!(set_extras(&home, "a b", vec![]).is_err());
+        assert!(set_extras(&home, "api", vec![extra(Path::new("no/such"), "")]).unwrap_err().contains("not a folder"));
+        assert!(set_extras(&home, "api", vec![extra(&own, "")]).unwrap_err().contains("workfolder"));
+        assert!(set_extras(&home, "api", vec![extra(&docs, ""), extra(&docs, "")]).is_err());
+        assert!(extras_of(&home, "api").is_empty());
+
+        let both = vec![extra(&public, " The \"public\"\n repo "), extra(&docs, "")];
+        let saved = set_extras(&home, "api", both).unwrap();
+        assert_eq!(saved, [extra(&public, "The \"public\" repo"), extra(&docs, "")]);
+        assert_eq!(extras_of(&home, "api"), saved);
+        assert!(extras_of(&home, "web").is_empty());
+        assert_eq!(home.folders().unwrap(), BTreeMap::from([("api".into(), own)]));
+
+        std::fs::remove_dir(&public).unwrap();
+        assert_eq!(extras_of(&home, "api"), saved[1..], "only those that are there");
+        set_extras(&home, "api", saved.clone()).unwrap();
+        set_extras(&home, "api", vec![]).unwrap();
+        assert!(Home::open(home.dir.clone()).unwrap().config.extra_folders.is_empty());
     }
 
     #[test]

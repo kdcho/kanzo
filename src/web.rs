@@ -271,6 +271,10 @@ fn router(home: Home, guard: Arc<Guard>, shutdown: CancellationToken, push: Arc<
                 .put(choose_repo)
                 .route_layer(middleware::from_fn_with_state(guard.clone(), this_computer)),
         )
+        .route(
+            "/api/agents/extras",
+            axum::routing::put(set_extras).route_layer(middleware::from_fn_with_state(guard.clone(), this_computer)),
+        )
         .route("/remote/{*path}", any(remote))
         .merge(board)
         .merge(notifications)
@@ -1151,6 +1155,19 @@ async fn choose_repo(State(home): Shared, Json(c): Json<Choice>) -> Reply {
 }
 
 #[derive(Deserialize)]
+struct Extras {
+    project: String,
+    extras: Vec<crate::home::Extra>,
+}
+
+async fn set_extras(State(home): Shared, Json(x): Json<Extras>) -> Reply {
+    let extras = blocking(move || crate::agents::set_extras(&home, &x.project, x.extras))
+        .await?
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(json!({ "extras": extras })).into_response())
+}
+
+#[derive(Deserialize)]
 struct Handover {
     #[serde(flatten)]
     ask: Ask,
@@ -1317,10 +1334,12 @@ struct Look {
     shared: bool,
     /// One the agent changed, or the whole repo.
     file: Option<String>,
+    /// The file's repo, if it isn't the project's own.
+    repo: Option<std::path::PathBuf>,
 }
 
 async fn look_at_changes(Extension(runs): Extension<Arc<Runs>>, Json(l): Json<Look>) -> Reply {
-    runs.look(l.task, l.shared, l.file).await.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    runs.look(l.task, l.shared, l.file, l.repo).await.map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(json!({})).into_response())
 }
 

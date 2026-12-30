@@ -16,11 +16,25 @@ pub struct Changed {
     pub root: PathBuf,
     /// Each file with what git calls its content before the first change, or none for a new one.
     pub files: BTreeMap<String, Option<String>>,
+    /// The same for the project's other repos.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<Changed>,
+}
+
+impl Changed {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.others.iter().all(Changed::is_empty)
+    }
+
+    /// The changes in the repo at `root`, or in the project's own one.
+    pub fn of(&self, root: Option<&Path>) -> Option<&Changed> {
+        root.map_or(Some(self), |root| self.others.iter().find(|c| c.root == root))
+    }
 }
 
 /// A repo at one moment.
 pub struct Snapshot {
-    root: PathBuf,
+    pub root: PathBuf,
     tree: String,
 }
 
@@ -48,7 +62,7 @@ fn line(out: Vec<u8>) -> Option<String> {
 
 /// None outside a git repo. Files that git ignores are left out.
 pub fn snapshot(folder: &Path) -> Option<Snapshot> {
-    let root = PathBuf::from(line(git(folder, None, &["rev-parse", "--show-toplevel"])?)?);
+    let root = root_of(folder)?;
     let temp = tempfile::tempdir().ok()?;
     let index = temp.path().join("index");
     // A copy knows the files that didn't change, so git needn't read them again.
@@ -63,7 +77,7 @@ pub fn snapshot(folder: &Path) -> Option<Snapshot> {
 /// Adds what changed between two snapshots to what changed before.
 pub fn add(all: &mut Changed, before: &Snapshot, after: &Snapshot) {
     if all.root != before.root {
-        *all = Changed { root: before.root.clone(), ..Default::default() };
+        *all = Changed { root: before.root.clone(), others: std::mem::take(&mut all.others), ..Default::default() };
     }
     let args = ["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", &before.tree, &after.tree];
     let out = git(&before.root, None, &args).unwrap_or_default();
@@ -76,9 +90,43 @@ pub fn add(all: &mut Changed, before: &Snapshot, after: &Snapshot) {
     }
 }
 
+/// The same for another repo of the project.
+pub fn add_other(all: &mut Changed, before: &Snapshot, after: &Snapshot) {
+    let mut one = match all.others.iter().position(|c| c.root == before.root) {
+        Some(at) => all.others.remove(at),
+        None => Changed { root: before.root.clone(), ..Default::default() },
+    };
+    add(&mut one, before, after);
+    if !one.is_empty() {
+        all.others.push(one);
+    }
+}
+
+/// The top folder of the repo a folder is in.
+pub fn root_of(folder: &Path) -> Option<PathBuf> {
+    Some(PathBuf::from(line(git(folder, None, &["rev-parse", "--show-toplevel"])?)?))
+}
+
+/// Whether a branch is named after a task: `api#12`, or `api#12-add-login`.
+fn is_of(branch: &str, task: &str) -> bool {
+    branch.strip_prefix(task).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+}
+
+fn branches(folder: &Path) -> String {
+    let all = git(folder, None, &["for-each-ref", "--format=%(refname:short)", "refs/heads/"]).unwrap_or_default();
+    String::from_utf8_lossy(&all).into_owned()
+}
+
+pub fn has_branch_of(folder: &Path, task: &str) -> bool {
+    branches(folder).lines().any(|b| is_of(b, task))
+}
+
 /// What is left to do in a repo before the work on a task is really done.
 #[derive(Debug, Default, PartialEq, Serialize)]
 pub struct Left {
+    /// The name of its folder, if it isn't the project's own repo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     /// The task's own branch if it has one, named like `api#12-add-login`, or the one checked out.
     pub branch: Option<String>,
     /// How many files on that branch have changes that no commit has.
@@ -114,11 +162,10 @@ pub fn bases(folder: &Path) -> Vec<String> {
 
 /// None outside a git repo. `task` is a key like `api#12`.
 pub fn left(folder: &Path, task: &str, bases: &[String]) -> Option<Left> {
-    git(folder, None, &["rev-parse", "--show-toplevel"])?;
+    root_of(folder)?;
     let current = git(folder, None, &["symbolic-ref", "--quiet", "--short", "HEAD"]).and_then(line);
-    let all = git(folder, None, &["for-each-ref", "--format=%(refname:short)", "refs/heads/"]).unwrap_or_default();
-    let all = String::from_utf8_lossy(&all).into_owned();
-    let is_own = |b: &str| b.strip_prefix(task).is_some_and(|rest| rest.is_empty() || rest.starts_with('-'));
+    let all = branches(folder);
+    let is_own = |b: &str| is_of(b, task);
     // The one checked out first, if a task has several.
     let own = current.as_deref().filter(|b| is_own(b)).or_else(|| all.lines().find(|b| is_own(b)));
     let branch = own.map(String::from).or_else(|| current.clone());
@@ -139,7 +186,7 @@ pub fn left(folder: &Path, task: &str, bases: &[String]) -> Option<Left> {
     };
     let unmerged = has_commit && !bases.is_empty() && !bases.iter().any(merged);
     let short = |b: &String| b.trim_start_matches("refs/heads/").trim_start_matches("refs/remotes/").to_string();
-    Some(Left { branch, uncommitted, unmerged, bases: bases.iter().map(short).collect(), fresh: true })
+    Some(Left { repo: None, branch, uncommitted, unmerged, bases: bases.iter().map(short).collect(), fresh: true })
 }
 
 /// VS Code's command, which isn't on the PATH of every Mac that has it.
@@ -224,6 +271,40 @@ mod tests {
         let staged = git(repo, None, &["diff", "--cached", "--name-only"]).unwrap();
         assert!(staged.is_empty(), "the user's index is untouched");
         assert!(open_file(OsStr::new(""), &all, "theirs.txt").unwrap_err().contains("no agent changed"));
+    }
+
+    #[test]
+    fn changes_in_other_repos_are_kept_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = |name: &str| {
+            let folder = tmp.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            git(&folder, None, &["init", "-q"]).unwrap();
+            folder
+        };
+        let (own, public) = (repo("own"), repo("public"));
+        let change = |folder: &Path, file: &str| {
+            let before = snapshot(folder).unwrap();
+            std::fs::write(folder.join(file), file).unwrap();
+            (before, snapshot(folder).unwrap())
+        };
+        let mut all = Changed::default();
+        let same = snapshot(&public).unwrap();
+        add_other(&mut all, &same, &same);
+        assert!(all.is_empty() && all.others.is_empty());
+        for file in ["README.md", "LICENSE"] {
+            let (before, after) = change(&public, file);
+            add_other(&mut all, &before, &after);
+        }
+        let (before, after) = change(&own, "README.md");
+        add(&mut all, &before, &after);
+        assert_eq!(all.files.keys().collect::<Vec<_>>(), ["README.md"]);
+        let there = all.of(Some(&before.root)).is_none().then(|| all.of(Some(&same.root)).unwrap()).unwrap();
+        assert_eq!(there.files.keys().collect::<Vec<_>>(), ["LICENSE", "README.md"]);
+
+        // As older versions saved it.
+        let old: Changed = serde_json::from_str(r#"{ "root": "/api", "files": { "a": null } }"#).unwrap();
+        assert!(old.others.is_empty() && !old.is_empty());
     }
 
     #[test]

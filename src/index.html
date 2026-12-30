@@ -759,6 +759,9 @@ html:not(.can-hand) .hand { display: none; }
 .setting { display: flex; align-items: center; gap: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
 .setting .text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .setting .text span { color: var(--muted); font-size: 13px; }
+#settings-project-folders .mono { overflow-wrap: anywhere; }
+.setting.extra { border-top: 0; padding: 8px 0 0 16px; }
+.setting.extra .text { gap: 6px; }
 label.setting { cursor: pointer; }
 .setting.disabled, .popover form.disabled { opacity: .5; cursor: default; }
 .popover {
@@ -1060,7 +1063,7 @@ html:not(.ready) aside { visibility: hidden; }
           <select class="field" id="settings-model-claude" style="width:auto; max-width:240px" aria-label="Claude default model"></select>
         </label>
         <h3>Project workfolders</h3>
-        <p>Repositories on this computer automatically used when opening chats or handing tickets to agents.</p>
+        <p>Repositories on this computer automatically used when opening chats or handing tickets to agents. A project can have more folders, like the public copy of a private repo: agents may read them, and change them outside refinement.</p>
         <div id="settings-project-folders"></div>
       </section>
       <form class="settings-pane" data-section="sync" id="sync-form">
