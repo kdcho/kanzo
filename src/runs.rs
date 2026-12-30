@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ use crate::acp::{self, AcpTurn};
 use crate::agents::{self, Agent, AgentMode, Session};
 use crate::changes::{self, Changed, Left, Snapshot};
 use crate::chats::{self, ChatPatch, ChatRecord, ChatStore, MessageRecord, NewChat, StepRecord};
-use crate::home::Home;
+use crate::home::{Extra, Home};
 use crate::push::{Escalation, Push};
 use crate::share::{self, Net};
 
@@ -250,6 +250,9 @@ pub struct ChatOf {
 #[derive(Clone, Serialize)]
 pub struct FileOf {
     pub path: String,
+    /// The top folder of its repo, if it isn't the project's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<PathBuf>,
     /// `new`, `edited`, or `deleted`.
     pub how: &'static str,
 }
@@ -400,6 +403,11 @@ impl Runs {
     }
 
     fn files_of(all: &Changed) -> Vec<FileOf> {
+        let own = Self::files_in(all, None);
+        own.into_iter().chain(all.others.iter().flat_map(|c| Self::files_in(c, Some(&c.root)))).collect()
+    }
+
+    fn files_in(all: &Changed, repo: Option<&PathBuf>) -> Vec<FileOf> {
         all.files
             .iter()
             .filter_map(|(path, was)| {
@@ -409,7 +417,7 @@ impl Runs {
                     (Some(_), false) => "deleted",
                     (None, false) => return None,
                 };
-                Some(FileOf { path: path.clone(), how })
+                Some(FileOf { path: path.clone(), repo: repo.cloned(), how })
             })
             .collect()
     }
@@ -421,15 +429,26 @@ impl Runs {
         }
     }
 
-    async fn note_changes(self: &Arc<Self>, host: Option<&str>, chat: &ChatRecord, before: Snapshot) {
-        let (runs, folder) = (self.clone(), chat.folder.clone());
+    /// `before` has the project's own repo first, or none in its place.
+    async fn note_changes(self: &Arc<Self>, host: Option<&str>, chat: &ChatRecord, before: Vec<Option<Snapshot>>) {
+        let runs = self.clone();
         let id = Self::change_key_for(host, chat);
         let note = move || {
-            let Some(after) = changes::snapshot(&folder) else { return };
+            let pairs: Vec<_> = before
+                .into_iter()
+                .map(|before| before.and_then(|b| changes::snapshot(&b.root).map(|after| (b, after))))
+                .collect();
             let _saving = runs.saving.lock().unwrap_or_else(PoisonError::into_inner);
             let mut all = runs.changes_map();
-            changes::add(all.entry(id).or_default(), &before, &after);
-            all.retain(|_, c| !c.files.is_empty());
+            let task = all.entry(id).or_default();
+            for (at, (before, after)) in pairs.iter().enumerate().filter_map(|(at, p)| Some((at, p.as_ref()?))) {
+                if at == 0 {
+                    changes::add(task, before, after);
+                } else {
+                    changes::add_other(task, before, after);
+                }
+            }
+            all.retain(|_, c| !c.is_empty());
             let saved = serde_json::to_vec_pretty(&all).map_err(std::io::Error::other);
             if let Err(e) = saved.and_then(|text| crate::home::write_whole(&runs.home.dir.join(CHANGES), &text)) {
                 eprintln!("kanzo: cannot save {CHANGES}: {e}");
@@ -439,7 +458,14 @@ impl Runs {
     }
 
     /// Opens a task's or chat's repo in VS Code, or compares one changed file via `code --diff`.
-    pub async fn look(self: Arc<Self>, target: String, shared: bool, file: Option<String>) -> Result<(), String> {
+    /// `repo` is the top folder of the file's repo, if it isn't the project's own.
+    pub async fn look(
+        self: Arc<Self>,
+        target: String,
+        shared: bool,
+        file: Option<String>,
+        repo: Option<PathBuf>,
+    ) -> Result<(), String> {
         let path = search_path().await;
         let look = move || {
             let host = board_of(&self.home, shared)?;
@@ -451,7 +477,9 @@ impl Runs {
             };
             let Some(file) = file else { return changes::open_folder(&path, &folder) };
             let id = task_id(host.as_deref(), &target);
-            changes::open_file(&path, &self.changes_map().remove(&id).unwrap_or_default(), &file)
+            let all = self.changes_map().remove(&id).unwrap_or_default();
+            let changed = all.of(repo.as_deref()).ok_or_else(|| format!("no agent changed {file} here"))?;
+            changes::open_file(&path, changed, &file)
         };
         tokio::task::spawn_blocking(look).await.map_err(|e| e.to_string())?
     }
@@ -496,16 +524,37 @@ impl Runs {
         Ok(ChatDetail { chat, messages, run, changes })
     }
 
-    /// What is left in a ticket chat's repo before the ticket is really done.
-    pub async fn left(&self, chat_id: &str) -> Result<Option<Left>, String> {
+    /// What is left in a ticket chat's repos before the ticket is really done: in the project's own
+    /// one, and in each other one that has work on the ticket.
+    pub async fn left(&self, chat_id: &str) -> Result<Vec<Left>, String> {
         let chat = self.store()?.get(chat_id, joined(&self.home).as_deref())?.ok_or("chat not found")?;
-        let task = chat.task_key.ok_or("this chat has no ticket")?;
-        let folder = chat.folder.clone();
-        let bases = tokio::task::spawn_blocking(move || changes::bases(&folder)).await.map_err(|e| e.to_string())?;
-        let asked = tokio::time::timeout(Duration::from_secs(20), fetch_bases(&chat.folder, &bases)).await;
-        let (bases, fresh) = asked.ok().flatten().map_or((bases, false), |there| (there, true));
-        let look = move || changes::left(&chat.folder, &task, &bases).map(|l| Left { fresh, ..l });
-        tokio::task::spawn_blocking(look).await.map_err(|e| e.to_string())
+        let task = chat.task_key.clone().ok_or("this chat has no ticket")?;
+        let changed = self.changes_map().remove(&Self::change_key_for(chat.shared.then_some(&chat.board), &chat));
+        let changed = changed.unwrap_or_default();
+        let (home, ticket) = (self.home.clone(), task.clone());
+        let folders = move || {
+            let mut folders = vec![(None, chat.folder.clone())];
+            for (folder, root) in other_repos(&home, &chat) {
+                if changed.of(Some(&root)).is_some() || changes::has_branch_of(&folder, &ticket) {
+                    let name = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy().into_owned();
+                    folders.push((Some(name), folder));
+                }
+            }
+            folders
+        };
+        let folders = tokio::task::spawn_blocking(folders).await.map_err(|e| e.to_string())?;
+        let looks: Vec<_> = folders
+            .into_iter()
+            .map(|(repo, folder)| {
+                let task = task.clone();
+                tokio::spawn(async move { Some(Left { repo, ..left_in(folder, task).await? }) })
+            })
+            .collect();
+        let mut all = Vec::new();
+        for look in looks {
+            all.extend(look.await.map_err(|e| e.to_string())?);
+        }
+        Ok(all)
     }
 
     pub fn patch_chat(&self, chat_id: &str, req: PatchChatReq) -> Result<ChatRecord, String> {
@@ -773,10 +822,14 @@ impl Runs {
         }
 
         let before = if !read_only {
-            let folder = spec.chat.folder.clone();
-            tokio::task::spawn_blocking(move || changes::snapshot(&folder)).await.ok().flatten()
+            let (home, chat) = (self.home.clone(), spec.chat.clone());
+            let look = move || {
+                let others = other_repos(&home, &chat).into_iter().map(|(folder, _)| folder);
+                std::iter::once(chat.folder.clone()).chain(others).map(|f| changes::snapshot(&f)).collect()
+            };
+            tokio::task::spawn_blocking(look).await.unwrap_or_default()
         } else {
-            None
+            Vec::new()
         };
 
         let longest = if read_only { LONGEST } else { LONGEST_WORK };
@@ -875,7 +928,7 @@ impl Runs {
         saw_refining |= ev_refining;
         saw_moved_to_review |= ev_review;
 
-        if let Some(before) = before {
+        if !before.is_empty() {
             self.note_changes(spec.host.as_deref(), &spec.chat, before).await;
         }
 
@@ -972,9 +1025,22 @@ impl Runs {
             .ok_or_else(|| format!("{} needs `{cli}`, which isn't installed", spec.chat.agent.name()))?;
         let kanzo_exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let has_session = !spec.chat.session_id.is_empty();
-        let mut prompt_text = build_prompt(spec, read_only, has_session);
+        let mut extras = agents::extras_of(&self.home, &spec.chat.project);
+        extras.retain(|e| e.folder != spec.chat.folder);
+        // With each turn, as a chat can be older than the folders. A command like `/compact` would
+        // take it for its own words.
+        let is_command = spec.user_text.as_ref().is_some_and(|t| t.starts_with('/'));
+        let about_extras = if is_command { String::new() } else { extras_note(&extras, read_only) };
+        let mut prompt_text = build_prompt(spec, read_only, has_session) + &about_extras;
         if spec.chat.agent == Agent::Gemini && (read_only || spec.chat.mode != AgentMode::Auto) {
-            prompt_text.push_str(&repo_files_hint(&spec.chat.folder, &self.home.images(), &spec.chat.project).await);
+            let (images, project) = (self.home.images(), &spec.chat.project);
+            prompt_text.push_str(&repo_files_hint(&spec.chat.folder, &images, project).await);
+            for (n, extra) in extras.iter().enumerate() {
+                let hint = repo_files_hint(&extra.folder, &images, &format!("{project}-{}", n + 2)).await;
+                if !hint.is_empty() {
+                    prompt_text.push_str(&format!("\n\nFor `{}`:{hint}", extra.folder.display()));
+                }
+            }
         }
 
         match spec.chat.agent {
@@ -986,6 +1052,7 @@ impl Runs {
                     home_dir: &self.home.dir,
                     images_dir: &self.home.images(),
                     folder: &spec.chat.folder,
+                    extras: &extras,
                     session_id: has_session.then_some(spec.chat.session_id.as_str()),
                     mode: spec.chat.mode,
                     model: spec.chat.model.as_deref(),
@@ -1004,6 +1071,7 @@ impl Runs {
                         &path_env,
                         &kanzo_exe,
                         spec,
+                        &extras,
                         read_only,
                         has_session.then_some(spec.chat.session_id.as_str()),
                         &prompt_text,
@@ -1011,9 +1079,19 @@ impl Runs {
                     )
                     .await;
                 if has_session && first.as_ref().is_err_and(|e| no_chat(e)) {
-                    let retry_prompt = build_prompt(spec, read_only, false);
+                    let retry_prompt = build_prompt(spec, read_only, false) + &about_extras;
                     return self
-                        .run_claude_once(&exe, &path_env, &kanzo_exe, spec, read_only, None, &retry_prompt, events)
+                        .run_claude_once(
+                            &exe,
+                            &path_env,
+                            &kanzo_exe,
+                            spec,
+                            &extras,
+                            read_only,
+                            None,
+                            &retry_prompt,
+                            events,
+                        )
                         .await;
                 }
                 first
@@ -1028,6 +1106,7 @@ impl Runs {
         path_env: &OsString,
         kanzo_exe: &Path,
         spec: &TurnSpec,
+        extras: &[Extra],
         read_only: bool,
         session: Option<&str>,
         prompt_text: &str,
@@ -1052,6 +1131,10 @@ impl Runs {
         );
 
         let mut cmd = Command::new(exe);
+        // First, as it takes every value up to the next option.
+        for extra in extras {
+            cmd.arg("--add-dir").arg(&extra.folder);
+        }
         cmd.args(&args).env("PATH", path_env);
         cmd.env("KANZO_HOME", &self.home.dir);
         cmd.env("KANZO_NO_DELETE", "1");
@@ -1360,16 +1443,17 @@ impl Runs {
     pub fn hand(&self, ask: &Ask, new: bool) -> Result<(), String> {
         let folder = agents::folder_of(&self.home, &ask.task)?;
         let auto = self.home.auto_mode(ask.agent).unwrap_or_default();
+        let extras = agents::extras_of(&self.home, ask.task.split('#').next().unwrap_or_default());
         let host = board_of(&self.home, ask.shared)?;
         let board_name = host.as_deref().unwrap_or(OWN);
         let store = self.store()?;
         let existing =
             if new { None } else { store.find_for_task(board_name, ask.shared, &ask.task, Some(ask.agent))? };
         match existing.filter(|c| !c.session_id.is_empty() && c.folder == folder) {
-            Some(chat) => agents::start(ask.agent, &ask.task, Session::Work(&chat.session_id), &folder, auto),
+            Some(chat) => agents::start(ask.agent, &ask.task, Session::Work(&chat.session_id), &folder, &extras, auto),
             None => {
                 let session = chats::new_uuid()?;
-                agents::start(ask.agent, &ask.task, Session::New(&session), &folder, auto)?;
+                agents::start(ask.agent, &ask.task, Session::New(&session), &folder, &extras, auto)?;
                 let project = ask.task.split('#').next().unwrap_or_default();
                 let pref = self
                     .home
@@ -1406,7 +1490,8 @@ impl Runs {
             .filter(|c| !c.session_id.is_empty())
             .ok_or_else(|| format!("{} has no terminal chat on {} here", ask.agent.name(), ask.task))?;
         let auto = self.home.auto_mode(ask.agent).unwrap_or_default();
-        agents::start(ask.agent, &ask.task, Session::Look(&chat.session_id), &chat.folder, auto)
+        let extras = agents::extras_of(&self.home, &chat.project);
+        agents::start(ask.agent, &ask.task, Session::Look(&chat.session_id), &chat.folder, &extras, auto)
     }
 
     async fn fetch_task(&self, host: Option<&str>, task_key: &str) -> Result<Value, String> {
@@ -1679,6 +1764,31 @@ fn build_prompt(spec: &TurnSpec, read_only: bool, has_session: bool) -> String {
     )
 }
 
+/// Tells an agent about the project's other folders.
+fn extras_note(extras: &[Extra], read_only: bool) -> String {
+    if extras.is_empty() {
+        return String::new();
+    }
+    let list: Vec<String> = extras
+        .iter()
+        .map(|e| match e.note.as_str() {
+            "" => format!("- `{}`", e.folder.display()),
+            note => format!("- `{}`: {note}", e.folder.display()),
+        })
+        .collect();
+    let may = if read_only {
+        "You can read them, but do not change anything there now."
+    } else {
+        "You can change them when the work needs it. Always ask the user before you push or publish anything from \
+         them, even if they told you to push the workfolder."
+    };
+    format!(
+        "\n\n[Context from Kanzo: besides its workfolder, this project has these folders on this computer:\n{}\n\
+         {may} Before you work in one, read its own AGENTS.md or CLAUDE.md if it has one.]",
+        list.join("\n")
+    )
+}
+
 /// Gives Gemini an upfront index of tracked/unignored files in the repo so it can inspect files
 /// directly with `read_file` without needing shell directory-listing commands first.
 async fn repo_files_hint(folder: &Path, allowed_dir: &Path, project: &str) -> String {
@@ -1725,6 +1835,29 @@ fn may_read(folder: &Path) -> String {
 fn no_chat(error: &str) -> bool {
     let error = error.to_lowercase();
     error.contains("no conversation found") || (error.contains("conversation") && error.contains("not found"))
+}
+
+/// The project's other folders that are repos of their own, each with the repo's top folder.
+fn other_repos(home: &Home, chat: &ChatRecord) -> Vec<(PathBuf, PathBuf)> {
+    let mut seen: Vec<PathBuf> = changes::root_of(&chat.folder).into_iter().collect();
+    let mut found = Vec::new();
+    for extra in agents::extras_of(home, &chat.project) {
+        if let Some(root) = changes::root_of(&extra.folder).filter(|r| !seen.contains(r)) {
+            seen.push(root.clone());
+            found.push((extra.folder, root));
+        }
+    }
+    found
+}
+
+/// What is left in one repo, with its bases as the remote has them now. None outside a git repo.
+async fn left_in(folder: PathBuf, task: String) -> Option<Left> {
+    let at = folder.clone();
+    let bases = tokio::task::spawn_blocking(move || changes::bases(&at)).await.ok()?;
+    let asked = tokio::time::timeout(Duration::from_secs(20), fetch_bases(&folder, &bases)).await;
+    let (bases, fresh) = asked.ok().flatten().map_or((bases, false), |there| (there, true));
+    let look = move || changes::left(&folder, &task, &bases).map(|l| Left { fresh, ..l });
+    tokio::task::spawn_blocking(look).await.ok()?
 }
 
 /// Brings `bases` up to date and answers with those that are still there, or None if the remote
@@ -1912,6 +2045,17 @@ mod tests {
         assert!(asked.contains("move the ticket to review") && asked.ends_with("\n\nRename it"));
         assert!(build_prompt(&spec(true), false, false).contains("read it with get_task first"));
         assert_eq!(build_prompt(&spec(false), false, true), "Rename it");
+    }
+
+    #[test]
+    fn an_agent_hears_of_the_other_folders() {
+        assert_eq!(extras_note(&[], false), "");
+        let extra = |folder: &str, note: &str| Extra { folder: folder.into(), note: note.into() };
+        let extras = [extra("/code/public", "The public repo"), extra("/code/docs", "")];
+        let work = extras_note(&extras, false);
+        assert!(work.contains("- `/code/public`: The public repo\n- `/code/docs`\n"), "{work}");
+        assert!(work.contains("ask the user before you push"));
+        assert!(extras_note(&extras, true).contains("do not change anything there"));
     }
 
     #[test]

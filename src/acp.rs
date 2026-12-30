@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agents::{AgentMode, ModelOption};
 use crate::chats::StepRecord;
+use crate::home::Extra;
 use crate::runs::{DriverEvent, PermissionDecision, Question, Tree, doing, normalize_tool};
 
 static CACHED_MODELS: OnceLock<Mutex<Option<Vec<ModelOption>>>> = OnceLock::new();
@@ -64,6 +65,8 @@ pub struct AcpTurn<'a> {
     pub home_dir: &'a Path,
     pub images_dir: &'a Path,
     pub folder: &'a Path,
+    /// The project's other folders.
+    pub extras: &'a [Extra],
     pub session_id: Option<&'a str>,
     pub mode: AgentMode,
     pub model: Option<&'a str>,
@@ -83,6 +86,14 @@ pub async fn run_turn(turn: AcpTurn<'_>) -> Result<String, String> {
         && let Some(git_dir) = git_common_dir(turn.folder).await
     {
         cmd.arg("--add-dir").arg(git_dir);
+    }
+    for extra in turn.extras {
+        cmd.arg("--add-dir").arg(&extra.folder);
+        if turn.allow_git_dir
+            && let Some(git_dir) = git_common_dir(&extra.folder).await
+        {
+            cmd.arg("--add-dir").arg(git_dir);
+        }
     }
     cmd.env("PATH", turn.path_env);
     cmd.env("KANZO_HOME", turn.home_dir);

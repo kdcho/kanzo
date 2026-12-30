@@ -1804,7 +1804,7 @@ async function deleteComment(c) {
 }
 
 // The agents this computer can run, their models/defaults, and each project's folder here.
-let agents = [], folders = {}, agentDefaults = {}, agentModels = {};
+let agents = [], folders = {}, extraFolders = {}, agentDefaults = {}, agentModels = {};
 let sidebarChats = [], activeChatDetail = null, renamingChat = null, chatStream = null;
 let chatPending = [], chatSending = false, chatDiffOpen = false;
 const chatDrafts = new Map();
@@ -1827,6 +1827,7 @@ async function loadAgents() {
     const offer = await api("GET", "/agents", null, "local");
     agents = offer.agents || [];
     folders = offer.folders || {};
+    extraFolders = offer.extras || {};
     agentDefaults = offer.defaults || {};
     agentModels = offer.models || {};
   } catch { agents = []; }
@@ -1863,13 +1864,52 @@ function renderSettingsFolders() {
     box.replaceChildren(el("p", {}, tr("No active projects yet.")));
     return;
   }
-  box.replaceChildren(...projects.map((p) => {
+  box.replaceChildren(...projects.flatMap((p) => {
     const mapped = folders[p.slug];
-    return el("div", { class: "setting" },
+    return [el("div", { class: "setting" },
       el("span", { class: "text" }, p.name, el("span", { class: "mono" }, mapped || tr("No workfolder chosen"))),
+      mapped ? el("button", { type: "button", class: "btn", title: tr("Another folder agents may use for {0}", p.name), onclick: () => addExtra(p) },
+        tr("Add folder…")) : null,
       el("button", { type: "button", class: "btn", onclick: () => chooseRepo(p.slug, { then: () => renderSettingsFolders() }) },
-        mapped ? tr("Change…") : tr("Choose…")));
+        mapped ? tr("Change…") : tr("Choose…"))),
+      ...(extraFolders[p.slug] || []).map((x) => extraRow(p, x))];
   }));
+}
+
+function extraRow(p, x) {
+  const others = () => (extraFolders[p.slug] || []).filter((o) => o.folder !== x.folder);
+  const note = el("input", { class: "field", value: x.note, placeholder: tr("What is it for? Agents read this"), maxlength: "500",
+                             autocomplete: "off", "aria-label": tr("What {0} is for", folderName(x.folder)) });
+  note.addEventListener("change", () => saveExtras(p.slug, (extraFolders[p.slug] || []).map((o) => o.folder === x.folder ? { folder: o.folder, note: note.value } : o)));
+  return el("div", { class: "setting extra" },
+    el("span", { class: "text" }, el("span", { class: "mono" }, x.folder), note),
+    el("button", { type: "button", class: "btn", "aria-label": tr("Remove {0}", folderName(x.folder)),
+                   onclick: async () => { if (await saveExtras(p.slug, others())) renderSettingsFolders(); } }, tr("Remove")));
+}
+
+async function saveExtras(project, extras) {
+  try {
+    extraFolders[project] = (await api("PUT", "/agents/extras", { project, extras }, "local")).extras;
+    return true;
+  } catch (e) { toast(e.message); return false; }
+}
+
+function addExtra(p) {
+  chooseRepo(p.slug, {
+    title: tr("Another folder agents may use for {0}", p.name),
+    current: null,
+    onPick: async (folder) => {
+      const had = extraFolders[p.slug] || [];
+      const saved = await api("PUT", "/agents/extras", { project: p.slug, extras: [...had, { folder, note: "" }] }, "local");
+      extraFolders[p.slug] = saved.extras;
+      return () => {
+        renderSettingsFolders();
+        const label = tr("What {0} is for", folderName(saved.extras[saved.extras.length - 1].folder));
+        const note = [...document.querySelectorAll("#settings-project-folders input")].find((i) => i.getAttribute("aria-label") === label);
+        if (note) note.focus();
+      };
+    },
+  });
 }
 
 async function loadChatsList() {
@@ -2606,6 +2646,8 @@ function commitWork() {
     `- Put the pull request's link in the url of ${k} with update_task, and leave the task in review.`,
     "- If you can't open one from here, give me the link where I can create it.",
     "- Don't merge it.",
+    ...((extraFolders[activeChatDetail.chat.project] || []).length
+      ? ["- If the task also changed one of the project's other folders, commit that there too, and ask me before you push it."] : []),
   ].join("\n");
   // In plan mode it could do none of this.
   const mode = $("#chat-mode").value;
@@ -2619,10 +2661,13 @@ async function markDone() {
   paintReview();
   const warnings = [];
   try {
-    const { left } = await api("GET", `/chats/${encodeURIComponent(chatId)}/left`, null, "local");
-    if (left?.uncommitted) warnings.push(tr("{0} with uncommitted changes on {1}.", plural(left.uncommitted, "file"), left.branch || "HEAD"));
-    if (left?.unmerged) warnings.push(tr("{0} has work that isn't in {1} yet.", left.branch || "HEAD", left.bases.join(tr(" or ")))
-      + (left.fresh ? "" : " " + tr("The remote couldn't be reached, so this may be out of date.")));
+    const { left: repos } = await api("GET", `/chats/${encodeURIComponent(chatId)}/left`, null, "local");
+    for (const left of repos) {
+      const where = left.repo ? left.repo + ": " : "";
+      if (left.uncommitted) warnings.push(where + tr("{0} with uncommitted changes on {1}.", plural(left.uncommitted, "file"), left.branch || "HEAD"));
+      if (left.unmerged) warnings.push(where + tr("{0} has work that isn't in {1} yet.", left.branch || "HEAD", left.bases.join(tr(" or ")))
+        + (left.fresh ? "" : " " + tr("The remote couldn't be reached, so this may be out of date.")));
+    }
   } catch (e) { warnings.push(tr("The repo couldn't be checked: {0}", e.message)); }
   chatChecking = false;
   paintReview();
@@ -2727,12 +2772,12 @@ function changesBox({ task, files }) {
   const kinds = { new: tr("new"), edited: tr("edited"), deleted: tr("deleted") };
   return el("details", { class: "changes", open: files.length <= 12 ? "" : null },
     el("summary", {}, files.length === 1 ? tr("1 file changed") : tr("{0} files changed", files.length)),
-    ...files.map((f) => el("button", { type: "button", title: tr("Compare in VS Code"), onclick: () => openCode(task, f.path) },
-      el("span", { class: "path" }, f.path), el("span", { class: "how " + f.how }, kinds[f.how]))));
+    ...files.map((f) => el("button", { type: "button", title: tr("Compare in VS Code"), onclick: () => openCode(task, f.path, f.repo) },
+      el("span", { class: "path" }, f.repo ? folderName(f.repo) + ": " + f.path : f.path), el("span", { class: "how " + f.how }, kinds[f.how]))));
 }
 
-async function openCode(task, file = null) {
-  try { await api("POST", "/agents/changes", { task, file, shared: state.on === "shared" }, "local"); } catch (e) { toast(e.message); }
+async function openCode(task, file = null, repo = null) {
+  try { await api("POST", "/agents/changes", { task, file, repo, shared: state.on === "shared" }, "local"); } catch (e) { toast(e.message); }
 }
 
 // Permission prompt inside the ticket slide-over panel.

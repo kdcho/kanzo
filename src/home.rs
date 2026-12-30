@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::agents::{Agent, AgentMode, AgentPref, ResolvedPref};
 use crate::store::{self, ImagesOf, Store};
@@ -48,6 +48,10 @@ mcp_http = true
 # Where each project's code is on this computer, for "Hand to agent". Keep this at the end.
 # [folders]
 # api = 'C:\code\api'    # or '~/code/api'
+
+# Other folders its agents may use, each with a note that tells them what it's for.
+# [extra_folders]
+# api = [{ folder = 'C:\code\api-docs', note = "The public docs" }]
 "#;
 
 const GITIGNORE: &str = "\
@@ -76,6 +80,16 @@ pub struct AgentConfigs {
     pub gemini: Option<AgentPref>,
 }
 
+/// A folder agents may use for a project besides its own, like the public copy of a private repo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Extra {
+    pub folder: PathBuf,
+    /// What it's for, as the agents read it.
+    #[serde(default)]
+    pub note: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -93,6 +107,8 @@ pub struct Config {
     pub hosts: Vec<String>,
     /// Each project's folder on this computer, for "Hand to agent"; see `Home::folders`.
     pub folders: BTreeMap<String, PathBuf>,
+    /// See `Home::extra_folders`.
+    pub extra_folders: BTreeMap<String, Vec<Extra>>,
 }
 
 impl Default for Config {
@@ -108,6 +124,7 @@ impl Default for Config {
             editor: None,
             hosts: Vec::new(),
             folders: BTreeMap::new(),
+            extra_folders: BTreeMap::new(),
         }
     }
 }
@@ -159,19 +176,41 @@ impl Home {
 
     /// Remembers where a project's code is on this computer, leaving the rest of the file as it is.
     pub fn set_folder(&self, project: &str, folder: &Path) -> Result<()> {
+        self.set_in_table("folders", project, Some(toml_edit::value(folder.to_string_lossy().as_ref())))
+    }
+
+    pub fn set_extra_folders(&self, project: &str, extras: &[Extra]) -> Result<()> {
+        let list: toml_edit::Array = extras
+            .iter()
+            .map(|e| {
+                let mut one = toml_edit::InlineTable::new();
+                one.insert("folder", e.folder.to_string_lossy().as_ref().into());
+                one.insert("note", e.note.as_str().into());
+                one
+            })
+            .collect();
+        self.set_in_table("extra_folders", project, (!extras.is_empty()).then(|| toml_edit::value(list)))
+    }
+
+    /// None takes the project out.
+    fn set_in_table(&self, table: &str, project: &str, value: Option<toml_edit::Item>) -> Result<()> {
         let path = self.config_path();
         let mut text = fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
         let parse = |text: &str| {
             text.parse::<toml_edit::DocumentMut>().with_context(|| format!("{} is not valid", path.display()))
         };
-        if !parse(&text)?.contains_key("folders") {
+        if !parse(&text)?.contains_key(table) {
             // Last in the file: a setting the user uncomments below a table would land in it.
-            text = format!("{}\n\n[folders]\n", text.trim_end());
+            text = format!("{}\n\n[{table}]\n", text.trim_end());
         }
         let mut config = parse(&text)?;
-        let folders = &mut config["folders"];
-        let folders = folders.as_table_like_mut().context("folders in config.toml is not a table")?;
-        folders.insert(project, toml_edit::value(folder.to_string_lossy().as_ref()));
+        let projects = &mut config[table];
+        let projects =
+            projects.as_table_like_mut().with_context(|| format!("{table} in config.toml is not a table"))?;
+        match value {
+            Some(value) => projects.insert(project, value),
+            None => projects.remove(project),
+        };
         self.write_config(&config)
     }
 
@@ -259,6 +298,11 @@ impl Home {
 
     pub fn folders(&self) -> Result<BTreeMap<String, PathBuf>> {
         Ok(self.config_now()?.folders)
+    }
+
+    /// The other folders agents may use, by project.
+    pub fn extra_folders(&self) -> Result<BTreeMap<String, Vec<Extra>>> {
+        Ok(self.config_now()?.extra_folders)
     }
 
     /// Read again each time, so what is set while the board runs counts at once.

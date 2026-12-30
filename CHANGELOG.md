@@ -1,3 +1,7 @@
+## 0.4.3+refinement.26
+
+A project can have more folders than its workfolder, like the public copy of a private repo. Add them in Settings, under **Project workfolders**, each with a note that tells agents what it's for. Agents can read them in refinement and change them after it, and are told to ask before they push from one. The changed files and **Mark done** cover them too.
+
 ## 0.4.3+refinement.25
 
 A chat whose task is done says so above the message box, in place of the review buttons, for as long as the task stays in `done`.

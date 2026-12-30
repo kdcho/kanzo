@@ -169,6 +169,8 @@ On Windows and macOS, **Hand to agent**, the terminal icon on a card or the butt
 
 The first time, it asks which of this computer's git repos the project is, or for a folder's path, unless you chose it in **New project**, which also links the repo of the folder's git remote; **Change repo…** in the same menu picks another. Each computer remembers its own, under `[folders]` in `config.toml`. One that joined another board opens agents itself, in its own repos.
 
+**More than one folder:** if a project's work spans several, like a private repo and its public copy, add the others with **Add folder…** in Settings, under **Project workfolders**, each with a note on what it's for. Agents start in the project's own repo, can read the others in refinement and change them after it, and are told to ask before they push from one. What they changed there is listed too, and **Mark done** checks each of these repos that has work on the task. They are under `[extra_folders]` in `config.toml`.
+
 Dragging a card to `todo` offers the same: drop it on the agent that last worked on it, on the other one, or on **Move to todo**, which starts nothing. An agent that refined or discussed the task goes on in that chat; the menu also has a new one.
 
 ## Talk to agents in the comments
